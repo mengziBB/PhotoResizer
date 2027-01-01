@@ -30,7 +30,7 @@ fn main() -> eframe::Result<()> {
             .with_title("照片尺寸调整工具")
             .with_icon(icon)
             .with_inner_size([600.0, 950.0])
-            .with_min_inner_size([560.0, 910.0])
+            .with_min_inner_size([560.0, 600.0])
             .with_resizable(true),
         centered: true,
         ..Default::default()

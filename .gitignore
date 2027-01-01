@@ -2,4 +2,5 @@
 **/*.rs.bk
 *.pdb
 presets.json
+settings.json
 照片尺寸调整工具.exe

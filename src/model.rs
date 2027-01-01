@@ -3,6 +3,32 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// 输出边长上限（px）
+pub const MAX_SIDE: u32 = 30000;
+/// 输出总像素上限（约 120MP，RGB 缓冲约 360 MB）
+pub const MAX_PIXELS: u64 = 120_000_000;
+/// DPI 上限（JPEG JFIF 密度字段为 u16）
+pub const MAX_DPI: u32 = 65535;
+
+/// 校验输出尺寸是否在上限内；返回 Err 时可直接作为日志错误信息
+pub fn validate_output_dims(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("输出尺寸无效（宽高必须大于 0）".to_string());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(format!("输出尺寸过大：单边不能超过 {MAX_SIDE} px（当前 {w}×{h}）"));
+    }
+    let pixels = w as u64 * h as u64;
+    if pixels > MAX_PIXELS {
+        return Err(format!(
+            "输出像素过多：最多 {} 万像素（当前 {:.1} 万），请减小长边/短边",
+            MAX_PIXELS / 10_000,
+            pixels as f64 / 10_000.0
+        ));
+    }
+    Ok(())
+}
+
 /// 常用印刷尺寸与自定义模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresetId {
@@ -71,13 +97,26 @@ pub fn presets_config_path() -> PathBuf {
         .join("presets.json")
 }
 
-/// 读取 EXE 同目录的 presets.json；若不存在或损坏则回退默认预设
-pub fn load_presets(path: &Path) -> Vec<PresetSpec> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return default_presets();
+/// 读取 EXE 同目录的 presets.json；文件不存在静默用默认预设，损坏时回退默认并返回告警
+pub fn load_presets_checked(path: &Path) -> (Vec<PresetSpec>, Option<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (default_presets(), None),
+        Err(e) => {
+            return (
+                default_presets(),
+                Some(format!("预设文件读取失败（{e}），已使用默认预设")),
+            );
+        }
     };
-    let Ok(saved) = serde_json::from_str::<Vec<PresetSpec>>(&raw) else {
-        return default_presets();
+    let saved = match serde_json::from_str::<Vec<PresetSpec>>(&raw) {
+        Ok(saved) => saved,
+        Err(_) => {
+            return (
+                default_presets(),
+                Some("presets.json 内容损坏，已回退为默认预设（原文件保留未改动）".to_string()),
+            );
+        }
     };
 
     let mut merged = default_presets();
@@ -88,15 +127,62 @@ pub fn load_presets(path: &Path) -> Vec<PresetSpec> {
             slot.dpi = item.dpi.max(1);
         }
     }
-    merged
+    (merged, None)
 }
 
 pub fn save_presets(path: &Path, presets: &[PresetSpec]) -> Result<(), String> {
     let json = serde_json::to_string_pretty(presets).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(path, json.as_bytes()).map_err(|e| format!("写入 presets.json 失败: {e}"))
+    // 原子写入：先写同目录临时文件，再重命名覆盖
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入 presets.json 失败: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存 presets.json 失败: {e}")
+    })
 }
 
-/// 单次批处理任务参数（全局锁定最高印刷画质：16位线性光 Lanczos3 + JPEG 100%）
+/// 软件级设置（与尺寸预设分开保存到 settings.json）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub jpeg_quality: u8,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self { jpeg_quality: 90 }
+    }
+}
+
+pub fn settings_config_path() -> PathBuf {
+    presets_config_path().with_file_name("settings.json")
+}
+
+/// 读取设置；文件不存在、损坏或质量值不在三档内时回退默认值
+pub fn load_settings(path: &Path) -> AppSettings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    let Ok(mut s) = serde_json::from_str::<AppSettings>(&raw) else {
+        return AppSettings::default();
+    };
+    if !matches!(s.jpeg_quality, 80 | 90 | 100) {
+        s.jpeg_quality = 90;
+    }
+    s
+}
+
+pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
+    // 原子写入：先写同目录临时文件，再重命名覆盖
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存 settings.json 失败: {e}")
+    })
+}
+
+/// 单次批处理任务参数（Lanczos3 + 可调 JPEG/WebP 质量）
 #[derive(Debug, Clone)]
 pub struct JobConfig {
     pub input_dir: PathBuf,
@@ -119,8 +205,73 @@ pub enum WorkerEvent {
     Finished {
         success: usize,
         failed: usize,
+        cancelled: usize,
         elapsed_ms: u128,
         output_hint: String,
     },
     FatalError(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("photoresizer_test_{tag}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_presets_order_and_custom_long() {
+        let p = default_presets();
+        assert_eq!(p[0].id, PresetId::Inch1);
+        assert_eq!(p[1].id, PresetId::Inch2);
+        let custom = p.iter().find(|x| x.id == PresetId::CustomLongAuto).unwrap();
+        assert_eq!(custom.long_edge, 3500);
+        assert_eq!(custom.short_edge, None);
+    }
+
+    #[test]
+    fn validate_output_dims_limits() {
+        assert!(validate_output_dims(1200, 900).is_ok());
+        assert!(validate_output_dims(0, 900).is_err());
+        assert!(validate_output_dims(MAX_SIDE + 1, 10).is_err());
+        assert!(validate_output_dims(20000, 20000).is_err());
+    }
+
+    #[test]
+    fn presets_roundtrip_and_corruption_warning() {
+        let dir = temp_dir("presets");
+        let path = dir.join("presets.json");
+        let mut presets = default_presets();
+        presets[0].long_edge = 2222;
+        save_presets(&path, &presets).unwrap();
+        let (loaded, warn) = load_presets_checked(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded[0].long_edge, 2222);
+
+        fs::write(&path, "{broken json").unwrap();
+        let (loaded, warn) = load_presets_checked(&path);
+        assert!(warn.is_some());
+        assert_eq!(loaded[0].long_edge, default_presets()[0].long_edge);
+        assert!(!dir.join("presets.json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_fallback() {
+        let dir = temp_dir("settings");
+        let path = dir.join("settings.json");
+        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        save_settings(&path, &AppSettings { jpeg_quality: 100 }).unwrap();
+        assert_eq!(load_settings(&path).jpeg_quality, 100);
+        fs::write(&path, r#"{"jpeg_quality": 37}"#).unwrap();
+        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        let _ = fs::remove_dir_all(dir);
+    }
 }

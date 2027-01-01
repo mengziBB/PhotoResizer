@@ -1,6 +1,6 @@
 [package]
 name = "photo_resizer"
-version = "4.3.0"
+version = "4.4.0"
 edition = "2024"
 description = "照片尺寸调整工具（最高印刷画质 · 16位线性光 Lanczos3 · 青春毛玻璃胶囊风格）"
 build = "build.rs"
@@ -13,6 +13,7 @@ rayon = "1.12"
 rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+webp = "0.3"
 
 [build-dependencies]
 winresource = "0.1"
@@ -21,5 +22,6 @@ winresource = "0.1"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# 使用 unwind：单张图片的意外 panic 会被 catch_unwind 隔离为失败日志，不拖垮整个批次
+panic = "unwind"
 strip = "symbols"

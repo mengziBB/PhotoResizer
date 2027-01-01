@@ -1,5 +1,9 @@
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -9,7 +13,9 @@ use eframe::egui::{
 };
 
 use crate::model::{
-    JobConfig, PresetId, PresetSpec, WorkerEvent, load_presets, presets_config_path, save_presets,
+    AppSettings, JobConfig, MAX_DPI, MAX_SIDE, PresetId, PresetSpec, WorkerEvent,
+    load_presets_checked, load_settings, presets_config_path, save_presets, save_settings,
+    settings_config_path, validate_output_dims,
 };
 use crate::processor::{scan_images, spawn_batch_job};
 
@@ -33,8 +39,7 @@ const CHIP_UNSELECTED_BORDER: Color32 = Color32::from_rgb(142, 173, 232);
 const GLASS_PILL: Color32 = Color32::from_rgb(242, 247, 255);
 const GLASS_PILL_HOVER: Color32 = Color32::from_rgb(226, 238, 255);
 
-// JPG 输出质量档位（默认 90：画质与体积的平衡点）
-const DEFAULT_JPEG_QUALITY: u8 = 90;
+// JPG / 有损 WebP 输出质量档位（默认 90：画质与体积的平衡点，持久化在 settings.json）
 const JPEG_QUALITY_OPTIONS: &[(u8, &str, &str)] = &[
     (80, "标准 80", "文件最小，适合屏幕浏览、社交分享；放大细看有轻微压缩痕迹"),
     (90, "推荐 90", "画质与体积黄金平衡（默认）：日常冲印与高清屏观看几乎无损"),
@@ -56,6 +61,7 @@ pub struct PhotoResizerApp {
     current_dir: PathBuf,
     files: Vec<PathBuf>,
     config_path: PathBuf,
+    settings_path: PathBuf,
     presets: Vec<PresetSpec>,
     selected_preset: PresetId,
     long_edge_text: String,
@@ -67,6 +73,8 @@ pub struct PhotoResizerApp {
     confirm_save: Option<PendingSaveConfirm>,
 
     is_running: bool,
+    cancel_flag: Arc<AtomicBool>,
+    close_when_idle: bool,
     rx: Option<Receiver<WorkerEvent>>,
     done_count: usize,
     ok_count: usize,
@@ -74,33 +82,42 @@ pub struct PhotoResizerApp {
     total_count: usize,
     job_started: Option<Instant>,
     status_banner: String,
+    log_failures_only: bool,
     logs: Vec<String>,
 }
 
 impl PhotoResizerApp {
     pub fn new(initial_dir: PathBuf) -> Self {
         let config_path = presets_config_path();
-        let presets = load_presets(&config_path);
+        let settings_path = settings_config_path();
+        let settings = load_settings(&settings_path);
+        let (presets, preset_warning) = load_presets_checked(&config_path);
         let default_preset = presets[0].clone();
         let files = scan_images(&initial_dir);
-        let initial_log = format!(
-            "✦ 就绪 · 检测到 {} 张图片 · 16位线性光 Lanczos3 · JPEG 质量 {}%",
+        let mut logs = vec![format!(
+            "✦ 就绪 · 检测到 {} 张图片 · Lanczos3 高画质缩放 · JPEG 质量 {}%",
             files.len(),
-            DEFAULT_JPEG_QUALITY,
-        );
+            settings.jpeg_quality,
+        )];
+        if let Some(w) = preset_warning {
+            logs.push(format!("⚠ {w}"));
+        }
         Self {
             current_dir: initial_dir,
             files,
             config_path,
+            settings_path,
             presets,
             selected_preset: default_preset.id,
             long_edge_text: default_preset.long_edge.to_string(),
             short_edge_text: default_preset.short_edge.unwrap_or(900).to_string(),
             dpi_text: default_preset.dpi.to_string(),
             split_orientation: false,
-            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            jpeg_quality: settings.jpeg_quality,
             confirm_save: None,
             is_running: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            close_when_idle: false,
             rx: None,
             done_count: 0,
             ok_count: 0,
@@ -108,7 +125,8 @@ impl PhotoResizerApp {
             total_count: 0,
             job_started: None,
             status_banner: "等待启动".to_string(),
-            logs: vec![initial_log],
+            log_failures_only: false,
+            logs,
         }
     }
 
@@ -153,17 +171,17 @@ impl PhotoResizerApp {
         };
 
         let new_long = match self.long_edge_text.trim().parse::<u32>() {
-            Ok(v) if v > 0 => v,
+            Ok(v) if v > 0 && v <= MAX_SIDE => v,
             _ => {
-                self.log_error("保存失败：长边像素必须是大于 0 的整数！");
+                self.log_error(format!("保存失败：长边像素必须是 1–{MAX_SIDE} 的整数！"));
                 return;
             }
         };
 
         let new_dpi = match self.dpi_text.trim().parse::<u32>() {
-            Ok(v) if v > 0 => v,
+            Ok(v) if v > 0 && v <= MAX_DPI => v,
             _ => {
-                self.log_error("保存失败：DPI 必须是大于 0 的整数！");
+                self.log_error(format!("保存失败：DPI 必须是 1–{MAX_DPI} 的整数！"));
                 return;
             }
         };
@@ -172,13 +190,19 @@ impl PhotoResizerApp {
             None
         } else {
             match self.short_edge_text.trim().parse::<u32>() {
-                Ok(v) if v > 0 => Some(v),
+                Ok(v) if v > 0 && v <= MAX_SIDE => Some(v),
                 _ => {
-                    self.log_error("保存失败：短边像素必须是大于 0 的整数！");
+                    self.log_error(format!("保存失败：短边像素必须是 1–{MAX_SIDE} 的整数！"));
                     return;
                 }
             }
         };
+        if let Some(s) = new_short
+            && let Err(e) = validate_output_dims(new_long, s)
+        {
+            self.log_error(format!("保存失败：{e}"));
+            return;
+        }
 
         if new_long == cur.long_edge && new_short == cur.short_edge && new_dpi == cur.dpi {
             self.logs.push(format!("ℹ 「{}」参数未修改，无需保存。", cur.label));
@@ -281,17 +305,17 @@ impl PhotoResizerApp {
         }
 
         let target_long = match self.long_edge_text.trim().parse::<u32>() {
-            Ok(v) if v > 0 => v,
+            Ok(v) if v > 0 && v <= MAX_SIDE => v,
             _ => {
-                self.log_error("长边像素必须是大于 0 的整数！");
+                self.log_error(format!("长边像素必须是 1–{MAX_SIDE} 的整数！"));
                 return;
             }
         };
 
         let dpi = match self.dpi_text.trim().parse::<u32>() {
-            Ok(v) if v > 0 => v,
+            Ok(v) if v > 0 && v <= MAX_DPI => v,
             _ => {
-                self.log_error("DPI 必须是大于 0 的整数！");
+                self.log_error(format!("DPI 必须是 1–{MAX_DPI} 的整数！"));
                 return;
             }
         };
@@ -301,17 +325,25 @@ impl PhotoResizerApp {
             None
         } else {
             match self.short_edge_text.trim().parse::<u32>() {
-                Ok(v) if v > 0 => Some(v),
+                Ok(v) if v > 0 && v <= MAX_SIDE => Some(v),
                 _ => {
-                    self.log_error("短边像素必须是大于 0 的整数！");
+                    self.log_error(format!("短边像素必须是 1–{MAX_SIDE} 的整数！"));
                     return;
                 }
             }
         };
+        if let Some(s) = target_short
+            && let Err(e) = validate_output_dims(target_long, s)
+        {
+            self.log_error(e);
+            return;
+        }
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.is_running = true;
+        self.cancel_flag.store(false, Ordering::Relaxed);
+        self.close_when_idle = false;
         self.done_count = 0;
         self.ok_count = 0;
         self.err_count = 0;
@@ -320,10 +352,24 @@ impl PhotoResizerApp {
         self.status_banner = "高画质并行处理中...".to_string();
         self.logs.clear();
         self.logs.push(format!(
-            "🚀 启动处理 · 16位线性光 Lanczos3 · JPEG 质量 {}% · 共 {} 张",
+            "🚀 启动处理 · Lanczos3 高画质缩放 · JPEG 质量 {}% · 共 {} 张",
             self.jpeg_quality,
             self.total_count
         ));
+        let bmp_count = self
+            .files
+            .iter()
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
+            })
+            .count();
+        if bmp_count > 0 {
+            self.logs.push(format!(
+                "⚠ 包含 {bmp_count} 张 BMP：BMP 为无压缩格式，输出体积会很大，建议改用 JPG 或 PNG"
+            ));
+        }
 
         let config = JobConfig {
             input_dir: self.current_dir.clone(),
@@ -335,7 +381,7 @@ impl PhotoResizerApp {
             jpeg_quality: self.jpeg_quality,
         };
 
-        spawn_batch_job(config, tx, ctx.clone());
+        spawn_batch_job(config, tx, ctx.clone(), Arc::clone(&self.cancel_flag));
     }
 
     fn drain_events(&mut self) {
@@ -356,24 +402,36 @@ impl PhotoResizerApp {
                     WorkerEvent::Finished {
                         success,
                         failed,
+                        cancelled,
                         elapsed_ms,
                         output_hint,
                     } => {
                         finished = true;
                         let secs = elapsed_ms as f64 / 1000.0;
                         let fps = if secs > 0.001 {
-                            (success + failed) as f64 / secs
+                            (success + failed + cancelled) as f64 / secs
                         } else {
-                            (success + failed) as f64
+                            (success + failed + cancelled) as f64
                         };
-                        self.status_banner = format!(
-                            "完成！成功 {success} · 失败 {failed} · {:.2}s ({:.1} 张/秒)",
-                            secs, fps
-                        );
-                        self.logs.push(format!(
-                            "✦ 全部完成！成功 {success} 张 · 失败 {failed} 张 · 耗时 {:.2}s · 输出至「{}」",
-                            secs, output_hint
-                        ));
+                        if cancelled > 0 {
+                            self.status_banner = format!(
+                                "已停止！成功 {success} · 失败 {failed} · 跳过 {cancelled} · {:.2}s",
+                                secs
+                            );
+                            self.logs.push(format!(
+                                "■ 任务已取消：成功 {success} 张 · 失败 {failed} 张 · 跳过 {cancelled} 张 · 耗时 {:.2}s",
+                                secs
+                            ));
+                        } else {
+                            self.status_banner = format!(
+                                "完成！成功 {success} · 失败 {failed} · {:.2}s ({:.1} 张/秒)",
+                                secs, fps
+                            );
+                            self.logs.push(format!(
+                                "✦ 全部完成！成功 {success} 张 · 失败 {failed} 张 · 耗时 {:.2}s · 输出至「{}」",
+                                secs, output_hint
+                            ));
+                        }
                     }
                     WorkerEvent::FatalError(msg) => {
                         finished = true;
@@ -391,10 +449,30 @@ impl PhotoResizerApp {
         self.trim_logs();
     }
 
+    fn is_keep_log_line(line: &str) -> bool {
+        line.starts_with('✗') || line.starts_with('⚠')
+    }
+
+    /// 日志最多保留 200 条；超出时优先删除最旧的普通记录，失败/告警记录永久保留
     fn trim_logs(&mut self) {
-        if self.logs.len() > 200 {
-            let drop_n = self.logs.len() - 200;
-            self.logs.drain(0..drop_n);
+        while self.logs.len() > 200 {
+            if let Some(pos) = self.logs.iter().position(|l| !Self::is_keep_log_line(l)) {
+                self.logs.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn export_log(&mut self) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = self.current_dir.join(format!("处理日志_{secs}.txt"));
+        match fs::write(&path, self.logs.join("\r\n")) {
+            Ok(()) => self.logs.push(format!("📄 已导出日志：{}", path.display())),
+            Err(e) => self.log_error(format!("导出日志失败: {e}")),
         }
     }
 
@@ -480,10 +558,12 @@ impl PhotoResizerApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if hero_gradient_capsule(ui, "确认保存", 104.0, 34.0, true).clicked() {
+                        let confirm_resp = hero_gradient_capsule(ui, "确认保存", 104.0, 34.0, true);
+                        if widget_activated(ui, &confirm_resp) {
                             do_confirm = true;
                         }
-                        if capsule_button(ui, "取消", 84.0, 34.0, false, true).clicked() {
+                        let cancel_resp = capsule_button(ui, "取消", 84.0, 34.0, false, true);
+                        if widget_activated(ui, &cancel_resp) {
                             do_cancel = true;
                         }
                     });
@@ -504,6 +584,19 @@ impl eframe::App for PhotoResizerApp {
         self.drain_events();
         self.handle_dropped_files(&ctx);
 
+        // 关闭窗口时若任务仍在运行：先请求取消并拦截关闭，等当前写入安全完成后自动退出
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.is_running {
+                self.cancel_flag.store(true, Ordering::Relaxed);
+                self.close_when_idle = true;
+                self.status_banner = "正在停止并安全收尾…".to_string();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
+            }
+        } else if self.close_when_idle && !self.is_running {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         let full_rect = ui.max_rect();
         paint_youth_backdrop(ui.painter(), full_rect);
 
@@ -513,6 +606,11 @@ impl eframe::App for PhotoResizerApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.inner_margin(Margin::same(18)))
             .show(ui, |ui| {
+                // 小屏/高缩放时窗口可缩小，内容自动出现纵向滚动条
+                egui::ScrollArea::vertical()
+                    .id_salt("main_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 if modal_open {
                     ui.disable();
                 }
@@ -545,7 +643,8 @@ impl eframe::App for PhotoResizerApp {
                             Vec2::new(cell_w, row_h),
                             Layout::top_down(Align::Center),
                             |ui| {
-                                if capsule_button(ui, "刷新", 140.0, row_h, false, !self.is_running).clicked() {
+                                let r = capsule_button(ui, "刷新", 140.0, row_h, false, !self.is_running);
+                                if widget_activated(ui, &r) {
                                     self.refresh_scan();
                                 }
                             },
@@ -554,7 +653,8 @@ impl eframe::App for PhotoResizerApp {
                             Vec2::new(cell_w, row_h),
                             Layout::right_to_left(Align::Center),
                             |ui| {
-                                if capsule_button(ui, "选择文件夹", 180.0, row_h, true, !self.is_running).clicked() {
+                                let r = capsule_button(ui, "选择文件夹", 180.0, row_h, true, !self.is_running);
+                                if widget_activated(ui, &r) {
                                     self.pick_folder();
                                 }
                             },
@@ -591,7 +691,7 @@ impl eframe::App for PhotoResizerApp {
                             for spec in chunk {
                                 let active = self.selected_preset == spec.id;
                                 let is_dirty = active && dirty;
-                                if preset_capsule_chip(
+                                let chip_resp = preset_capsule_chip(
                                     ui,
                                     spec,
                                     chip_w,
@@ -599,9 +699,8 @@ impl eframe::App for PhotoResizerApp {
                                     active,
                                     is_dirty,
                                     !self.is_running,
-                                )
-                                .clicked()
-                                {
+                                );
+                                if widget_activated(ui, &chip_resp) {
                                     clicked_spec = Some(spec.clone());
                                 }
                             }
@@ -642,10 +741,9 @@ impl eframe::App for PhotoResizerApp {
                         ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
                             let save_label = if dirty { "保存修改*" } else { "保存" };
                             let save_enabled = !self.is_running && dirty;
-                            if save_capsule_button(ui, save_label, 112.0, 33.0, save_enabled)
-                                .on_hover_text("将当前微调后的长边 / 短边 / DPI 永久保存到所选预设")
-                                .clicked()
-                            {
+                            let save_resp = save_capsule_button(ui, save_label, 112.0, 33.0, save_enabled)
+                                .on_hover_text("将当前微调后的长边 / 短边 / DPI 永久保存到所选预设");
+                            if widget_activated(ui, &save_resp) {
                                 self.request_save_preset();
                             }
                         });
@@ -657,30 +755,29 @@ impl eframe::App for PhotoResizerApp {
                         ui.label(RichText::new("JPG 质量").size(11.5).color(C_SUB));
                         for (q, label, tip) in JPEG_QUALITY_OPTIONS {
                             let active = self.jpeg_quality == *q;
-                            if capsule_button(ui, label, 112.0, 30.0, active, !self.is_running)
-                                .on_hover_text(*tip)
-                                .clicked()
-                            {
+                            let q_resp = capsule_button(ui, label, 112.0, 30.0, active, !self.is_running)
+                                .on_hover_text(*tip);
+                            if widget_activated(ui, &q_resp) && self.jpeg_quality != *q {
                                 self.jpeg_quality = *q;
+                                let saved = save_settings(
+                                    &self.settings_path,
+                                    &AppSettings { jpeg_quality: *q },
+                                );
+                                if let Err(e) = saved {
+                                    self.log_error(e);
+                                }
                             }
                         }
                     });
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        Frame::NONE
-                            .fill(Color32::from_rgb(236, 244, 255))
-                            .stroke(Stroke::new(1.5, CHIP_UNSELECTED_BORDER))
-                            .corner_radius(CornerRadius::same(24))
-                            .inner_margin(Margin::symmetric(14, 9))
-                            .show(ui, |ui| {
-                                let _ = capsule_toggle(
-                                    ui,
-                                    &mut self.split_orientation,
-                                    "区分横竖构图 → 分别保存到「横构图_已处理 / 竖构图_已处理」",
-                                    !self.is_running,
-                                );
-                            });
+                        capsule_toggle_row(
+                            ui,
+                            &mut self.split_orientation,
+                            "区分横竖构图 → 分别保存到「横构图_已处理 / 竖构图_已处理」",
+                            !self.is_running,
+                        );
                     });
                 });
 
@@ -695,12 +792,23 @@ impl eframe::App for PhotoResizerApp {
                         "🚀 开始处理".to_string()
                     };
 
-                    if hero_gradient_capsule(ui, &run_label, run_w, 48.0, !self.is_running).clicked() {
+                    let run_resp = hero_gradient_capsule(ui, &run_label, run_w, 48.0, !self.is_running);
+                    if widget_activated(ui, &run_resp) {
                         self.start_job(&ctx);
                     }
 
-                    if capsule_button(ui, "打开输出", open_w, 48.0, false, true).clicked() {
-                        self.open_output_folder();
+                    if self.is_running {
+                        let stop_resp = capsule_button(ui, "■ 停止处理", open_w, 48.0, false, true);
+                        if widget_activated(ui, &stop_resp) {
+                            self.cancel_flag.store(true, Ordering::Relaxed);
+                            self.status_banner = "正在停止并安全收尾…".to_string();
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        let open_resp = capsule_button(ui, "打开输出", open_w, 48.0, false, true);
+                        if widget_activated(ui, &open_resp) {
+                            self.open_output_folder();
+                        }
                     }
                 });
 
@@ -714,6 +822,21 @@ impl eframe::App for PhotoResizerApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&self.status_banner).size(12.5).strong().color(C_INK));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let export_resp = capsule_button(ui, "导出日志", 78.0, 24.0, false, true);
+                            if widget_activated(ui, &export_resp) {
+                                self.export_log();
+                            }
+                            let filter_resp = capsule_button(
+                                ui,
+                                "仅看失败",
+                                82.0,
+                                24.0,
+                                self.log_failures_only,
+                                true,
+                            );
+                            if widget_activated(ui, &filter_resp) {
+                                self.log_failures_only = !self.log_failures_only;
+                            }
                             if self.is_running
                                 && let Some(st) = self.job_started
                             {
@@ -733,7 +856,15 @@ impl eframe::App for PhotoResizerApp {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            if self.log_failures_only
+                                && !self.logs.iter().any(|l| Self::is_keep_log_line(l))
+                            {
+                                ui.label(RichText::new("暂无失败或告警记录").size(11.5).color(C_SUB));
+                            }
                             for line in &self.logs {
+                                if self.log_failures_only && !Self::is_keep_log_line(line) {
+                                    continue;
+                                }
                                 let color = if line.starts_with('✗') {
                                     Color32::from_rgb(225, 29, 72)
                                 } else if line.starts_with('✓') {
@@ -745,6 +876,7 @@ impl eframe::App for PhotoResizerApp {
                             }
                         });
                 });
+                    });
             });
 
         // 二次保存确认弹窗
@@ -752,382 +884,5 @@ impl eframe::App for PhotoResizerApp {
     }
 }
 
-fn paint_youth_backdrop(painter: &egui::Painter, rect: Rect) {
-    let mut mesh = Mesh::default();
-    let tl = Color32::from_rgb(224, 244, 255);
-    let tr = Color32::from_rgb(235, 233, 255);
-    let br = Color32::from_rgb(255, 229, 242);
-    let bl = Color32::from_rgb(220, 248, 244);
-
-    mesh.colored_vertex(rect.left_top(), tl);
-    mesh.colored_vertex(rect.right_top(), tr);
-    mesh.colored_vertex(rect.right_bottom(), br);
-    mesh.colored_vertex(rect.left_bottom(), bl);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
-
-    let orb1 = Pos2::new(rect.left() + rect.width() * 0.14, rect.top() + rect.height() * 0.16);
-    let orb2 = Pos2::new(rect.left() + rect.width() * 0.88, rect.top() + rect.height() * 0.24);
-    let orb3 = Pos2::new(rect.left() + rect.width() * 0.78, rect.top() + rect.height() * 0.86);
-    let orb4 = Pos2::new(rect.left() + rect.width() * 0.20, rect.top() + rect.height() * 0.82);
-
-    painter.circle_filled(orb1, 130.0, Color32::from_rgba_premultiplied(125, 211, 252, 55));
-    painter.circle_filled(orb2, 115.0, Color32::from_rgba_premultiplied(244, 114, 182, 48));
-    painter.circle_filled(orb3, 145.0, Color32::from_rgba_premultiplied(167, 139, 250, 44));
-    painter.circle_filled(orb4, 100.0, Color32::from_rgba_premultiplied(110, 231, 183, 46));
-}
-
-fn glass_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    Frame::NONE
-        .fill(GLASS_CARD)
-        .stroke(Stroke::new(1.5, GLASS_BORDER))
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(Margin::symmetric(16, 12))
-        .shadow(egui::Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_rgba_premultiplied(120, 140, 200, 32),
-        })
-        .show(ui, add_contents);
-}
-
-fn draw_count_badge(ui: &mut Ui, text: &str) {
-    Frame::NONE
-        .fill(Color32::from_rgb(224, 242, 254))
-        .stroke(Stroke::new(1.5, Color32::from_rgb(125, 190, 240)))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.0).strong().color(Color32::from_rgb(2, 132, 199)));
-        });
-}
-
-fn capsule_button(
-    ui: &mut Ui,
-    label: &str,
-    width: f32,
-    height: f32,
-    accent: bool,
-    enabled: bool,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-    let painter = ui.painter();
-
-    let (fill, stroke_col, text_col) = if !enabled {
-        (
-            Color32::from_rgb(235, 240, 248),
-            Color32::from_rgb(195, 207, 224),
-            Color32::from_rgb(148, 163, 184),
-        )
-    } else if accent {
-        let base = if resp.hovered() {
-            Color32::from_rgb(59, 130, 246)
-        } else {
-            C_INDIGO
-        };
-        (base, Color32::from_rgba_premultiplied(255, 255, 255, 210), Color32::WHITE)
-    } else {
-        let base = if resp.hovered() { GLASS_PILL_HOVER } else { GLASS_PILL };
-        (base, CHIP_UNSELECTED_BORDER, C_INK)
-    };
-
-    let radius = CornerRadius::same((height / 2.0) as u8);
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.5, stroke_col), StrokeKind::Inside);
-    let font_size = if height >= 40.0 { 15.5 } else { 13.0 };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(font_size),
-        text_col,
-    );
-    resp
-}
-
-fn save_capsule_button(
-    ui: &mut Ui,
-    label: &str,
-    width: f32,
-    height: f32,
-    enabled: bool,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-    let painter = ui.painter();
-    let radius = CornerRadius::same((height / 2.0) as u8);
-
-    if enabled {
-        let (l, r) = if resp.hovered() {
-            (Color32::from_rgb(245, 158, 11), Color32::from_rgb(244, 114, 182))
-        } else {
-            (C_AMBER, C_PINK)
-        };
-        paint_horizontal_gradient_pill(painter, rect, l, r, radius);
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.8, Color32::WHITE),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(13.0),
-            Color32::WHITE,
-        );
-    } else {
-        painter.rect_filled(rect, radius, Color32::from_rgb(233, 239, 248));
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.5, Color32::from_rgb(186, 200, 224)),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(13.0),
-            Color32::from_rgb(138, 154, 180),
-        );
-    }
-    resp
-}
-
-fn preset_capsule_chip(
-    ui: &mut Ui,
-    spec: &PresetSpec,
-    width: f32,
-    height: f32,
-    selected: bool,
-    dirty: bool,
-    enabled: bool,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-    let painter = ui.painter();
-    let radius = CornerRadius::same((height / 2.0) as u8);
-    let title = if dirty {
-        format!("{}*", spec.label)
-    } else {
-        spec.label.clone()
-    };
-    let sub = spec.sub_label();
-
-    if selected {
-        paint_horizontal_gradient_pill(painter, rect, C_CYAN, C_INDIGO, radius);
-        let stroke_col = if dirty { C_AMBER } else { Color32::WHITE };
-        painter.rect_stroke(rect, radius, Stroke::new(2.2, stroke_col), StrokeKind::Inside);
-        painter.text(
-            Pos2::new(rect.center().x, rect.center().y - 7.5),
-            Align2::CENTER_CENTER,
-            &title,
-            FontId::proportional(13.5),
-            Color32::WHITE,
-        );
-        painter.text(
-            Pos2::new(rect.center().x, rect.center().y + 9.0),
-            Align2::CENTER_CENTER,
-            &sub,
-            FontId::proportional(10.0),
-            Color32::from_rgba_premultiplied(240, 249, 255, 240),
-        );
-    } else {
-        // 未选中态也使用清晰饱满的蓝白胶囊底色 + 1.8px 明显描边
-        let fill = if resp.hovered() && enabled {
-            CHIP_UNSELECTED_HOVER
-        } else {
-            CHIP_UNSELECTED_BG
-        };
-        let border = if resp.hovered() && enabled {
-            C_CYAN
-        } else {
-            CHIP_UNSELECTED_BORDER
-        };
-        painter.rect_filled(rect, radius, fill);
-        painter.rect_stroke(rect, radius, Stroke::new(1.8, border), StrokeKind::Inside);
-        painter.text(
-            Pos2::new(rect.center().x, rect.center().y - 7.5),
-            Align2::CENTER_CENTER,
-            &title,
-            FontId::proportional(13.0),
-            if enabled { C_INK } else { C_SUB },
-        );
-        painter.text(
-            Pos2::new(rect.center().x, rect.center().y + 9.0),
-            Align2::CENTER_CENTER,
-            &sub,
-            FontId::proportional(10.0),
-            C_SUB,
-        );
-    }
-
-    resp
-}
-
-fn hero_gradient_capsule(
-    ui: &mut Ui,
-    label: &str,
-    width: f32,
-    height: f32,
-    enabled: bool,
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-    let painter = ui.painter();
-    let radius = CornerRadius::same((height / 2.0) as u8);
-
-    let (c_left, c_right) = if !enabled {
-        (Color32::from_rgb(148, 163, 184), Color32::from_rgb(191, 203, 224))
-    } else if resp.is_pointer_button_down_on() {
-        (Color32::from_rgb(37, 99, 235), Color32::from_rgb(219, 39, 119))
-    } else if resp.hovered() {
-        (Color32::from_rgb(56, 189, 248), Color32::from_rgb(244, 114, 182))
-    } else {
-        (C_INDIGO, C_PINK)
-    };
-
-    paint_horizontal_gradient_pill(painter, rect, c_left, c_right, radius);
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(2.0, Color32::from_rgba_premultiplied(255, 255, 255, 235)),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(15.5),
-        Color32::WHITE,
-    );
-    resp
-}
-
-fn paint_horizontal_gradient_pill(
-    painter: &egui::Painter,
-    rect: Rect,
-    left: Color32,
-    right: Color32,
-    _radius: CornerRadius,
-) {
-    let r = (rect.height() * 0.5).min(rect.width() * 0.5);
-    let cy = rect.center().y;
-    let lx = rect.left() + r;
-    let rx = rect.right() - r;
-
-    painter.circle_filled(Pos2::new(lx, cy), r, left);
-    painter.circle_filled(Pos2::new(rx, cy), r, right);
-
-    if rx > lx {
-        let mut mesh = Mesh::default();
-        mesh.colored_vertex(Pos2::new(lx, rect.top()), left);
-        mesh.colored_vertex(Pos2::new(rx, rect.top()), right);
-        mesh.colored_vertex(Pos2::new(rx, rect.bottom()), right);
-        mesh.colored_vertex(Pos2::new(lx, rect.bottom()), left);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(Shape::mesh(mesh));
-    }
-}
-
-fn pill_text_input(ui: &mut Ui, text: &mut String, width: f32, enabled: bool) -> bool {
-    let mut changed = false;
-    Frame::NONE
-        .fill(if enabled {
-            Color32::from_rgba_premultiplied(255, 255, 255, 240)
-        } else {
-            Color32::from_rgba_premultiplied(235, 240, 248, 175)
-        })
-        .stroke(Stroke::new(
-            1.5,
-            if enabled {
-                CHIP_UNSELECTED_BORDER
-            } else {
-                Color32::from_rgb(203, 213, 225)
-            },
-        ))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            changed = ui
-                .add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(text)
-                        .desired_width(width - 24.0)
-                        .frame(Frame::NONE)
-                        .font(FontId::proportional(13.0))
-                        .text_color(C_INK),
-                )
-                .changed();
-        });
-    changed
-}
-
-fn capsule_toggle(ui: &mut Ui, value: &mut bool, label: &str, enabled: bool) -> egui::Response {
-    let desired = Vec2::new(56.0, 30.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    ui.spacing_mut().item_spacing.x = 10.0;
-    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
-    if resp.clicked() && enabled {
-        *value = !*value;
-        resp.mark_changed();
-    }
-    let radius = CornerRadius::same(15);
-    let bg = if *value {
-        C_MINT
-    } else {
-        Color32::from_rgb(180, 196, 220)
-    };
-    ui.painter().rect_filled(rect, radius, bg);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.6, Color32::WHITE),
-        StrokeKind::Inside,
-    );
-    let knob_x = if *value {
-        rect.right() - 15.0
-    } else {
-        rect.left() + 15.0
-    };
-    ui.painter()
-        .circle_filled(Pos2::new(knob_x, rect.center().y), 11.0, Color32::WHITE);
-    ui.label(
-        RichText::new(label)
-            .size(14.5)
-            .strong()
-            .color(if enabled { C_INK } else { C_SUB }),
-    );
-    resp
-}
-
-fn capsule_progress_bar(ui: &mut Ui, progress: f32) {
-    let height = 10.0;
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let radius = CornerRadius::same(5);
-    ui.painter()
-        .rect_filled(rect, radius, Color32::from_rgba_premultiplied(219, 234, 254, 220));
-    let p = progress.clamp(0.0, 1.0);
-    if p > 0.0 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new((rect.width() * p).max(10.0), height));
-        paint_horizontal_gradient_pill(ui.painter(), fill_rect, C_CYAN, C_PINK, radius);
-    }
-}
-
-fn shorten_path(path: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = path.chars().collect();
-    if chars.len() <= max_chars {
-        return path.to_string();
-    }
-    let keep = (max_chars - 3) / 2;
-    let head: String = chars[..keep].iter().collect();
-    let tail: String = chars[chars.len() - keep..].iter().collect();
-    format!("{head}...{tail}")
-}
+mod widgets;
+use widgets::*;
