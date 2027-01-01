@@ -315,7 +315,18 @@ fn process_single_image(
     let mut file = File::open(img_path).map_err(|e| format!("打开失败: {e}"))?;
     if let Ok(meta) = file.metadata() {
         let len = meta.len() as usize;
-        ensure_len(&mut scratch.read_buf, len, "文件读取缓冲")?;
+        // 只预留容量，绝不改变 len：read_buf 已被 clear，read_to_end 从 0 位置写入
+        if scratch.read_buf.capacity() < len {
+            scratch
+                .read_buf
+                .try_reserve(len - scratch.read_buf.len())
+                .map_err(|_| {
+                    format!(
+                        "内存不足，无法分配文件读取缓冲（需要 {:.1} MB）",
+                        len as f64 / 1_048_576.0
+                    )
+                })?;
+        }
     }
     file.read_to_end(&mut scratch.read_buf)
         .map_err(|e| format!("读取失败: {e}"))?;
@@ -585,6 +596,39 @@ mod tests {
         assert_eq!(&canvas[center..center + 3], &[10, 20, 30]);
         let last = (2 * 6 + 3) * 3;
         assert_eq!(&canvas[last..last + 3], &[100, 110, 120]);
+    }
+
+    #[test]
+    fn process_single_image_reads_and_resizes_real_jpeg() {
+        let dir = std::env::temp_dir().join(format!("photoresizer_proc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let inp = dir.join("test.jpg");
+        // 用编码器生成真实 JPEG 文件
+        let mut raw = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw, 90)
+            .encode(&[200u8; 3 * 8 * 8], 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&inp, &raw).unwrap();
+
+        let cfg = JobConfig {
+            input_dir: dir.clone(),
+            files: vec![inp.clone()],
+            target_long: 4,
+            target_short: Some(4),
+            dpi: 300,
+            split_orientation: false,
+            jpeg_quality: 90,
+        };
+        let mut scratch = ThreadScratch::new();
+        let res = process_single_image(&inp, &cfg, None, None, Some(&out), &mut scratch);
+        assert!(res.is_ok(), "处理真实 JPEG 失败: {:?}", res.err());
+        let saved = out.join("test.jpg");
+        assert!(saved.exists());
+        let decoded = ImageReader::open(&saved).unwrap().decode().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

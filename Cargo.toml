@@ -1,6 +1,6 @@
 [package]
 name = "photo_resizer"
-version = "4.4.0"
+version = "4.4.1"
 edition = "2024"
 description = "照片尺寸调整工具（最高印刷画质 · 16位线性光 Lanczos3 · 青春毛玻璃胶囊风格）"
 build = "build.rs"
