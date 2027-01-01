@@ -1,0 +1,4 @@
+# 针对现代 x64 CPU 启用 AVX2 / FMA 指令集，最大化 fast_image_resize 卷积速度
+# 若只在当前电脑运行，可改成 target-cpu=native 榨干最后一点性能
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

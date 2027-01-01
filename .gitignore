@@ -1,0 +1,5 @@
+/target/
+**/*.rs.bk
+*.pdb
+presets.json
+照片尺寸调整工具.exe
