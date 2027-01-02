@@ -2,7 +2,7 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-Write-Host "✦ 开始编译「照片尺寸调整工具」v4.6.0 (Release / AVX2 / Fat LTO)..." -ForegroundColor Cyan
+Write-Host "✦ 开始编译「照片尺寸调整工具」v4.6.1 (Release / AVX2 / Fat LTO)..." -ForegroundColor Cyan
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw "未检测到 cargo，请先安装 Rust (https://rustup.rs/) 并重启终端。"

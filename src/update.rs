@@ -18,6 +18,7 @@ use windows_sys::Win32::Networking::WinInet::{
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_LATEST_URL: &str = "https://api.github.com/repos/mengziBB/PhotoResizer/releases/latest";
 const LATEST_PAGE_URL: &str = "https://github.com/mengziBB/PhotoResizer/releases/latest";
+const RELEASES_ATOM_URL: &str = "https://github.com/mengziBB/PhotoResizer/releases.atom";
 const DOWNLOAD_BASE_URL: &str = "https://github.com/mengziBB/PhotoResizer/releases/download";
 const MAX_API_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 120 * 1024 * 1024;
@@ -370,11 +371,7 @@ fn parse_tag_from_release_html(html: &str) -> Option<String> {
     None
 }
 
-fn check_latest_web() -> Result<Option<UpdateInfo>, String> {
-    let body = http_get(LATEST_PAGE_URL, None, MAX_API_RESPONSE, |_| {})?;
-    let html = String::from_utf8_lossy(&body);
-    let tag = parse_tag_from_release_html(&html)
-        .ok_or_else(|| "未能从最新版本页面解析版本号".to_string())?;
+fn build_update_for_tag(tag: String) -> Result<Option<UpdateInfo>, String> {
     if !is_newer(&tag, CURRENT_VERSION) {
         return Ok(None);
     }
@@ -389,14 +386,40 @@ fn check_latest_web() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
+fn check_latest_web() -> Result<Option<UpdateInfo>, String> {
+    let body = http_get(LATEST_PAGE_URL, None, MAX_API_RESPONSE, |_| {})?;
+    let html = String::from_utf8_lossy(&body);
+    let tag = parse_tag_from_release_html(&html)
+        .ok_or_else(|| "未能从最新版本页面解析版本号".to_string())?;
+    build_update_for_tag(tag)
+}
+
+/// GitHub Releases Atom 源：纯 XML、无需登录、不限流，页面结构变化时作为可靠回退
+fn check_latest_atom() -> Result<Option<UpdateInfo>, String> {
+    let body = http_get(RELEASES_ATOM_URL, None, MAX_API_RESPONSE, |_| {})?;
+    let xml = String::from_utf8_lossy(&body);
+    let tag = parse_tag_from_release_html(&xml)
+        .ok_or_else(|| "未能从 Releases Atom 源解析版本号".to_string())?;
+    build_update_for_tag(tag)
+}
+
 pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
-    // 首选网页重定向（无限流、无需 Token）；失败再回退 GitHub API
+    // 依次尝试：releases/latest 页面重定向 → Releases Atom 源 → GitHub API
+    let mut errors: Vec<String> = Vec::new();
     match check_latest_web() {
+        Ok(info) => return Ok(info),
+        Err(e) => errors.push(format!("页面解析失败（{e}）")),
+    }
+    match check_latest_atom() {
+        Ok(info) => return Ok(info),
+        Err(e) => errors.push(format!("Atom 源失败（{e}）")),
+    }
+    match check_latest_api() {
         Ok(info) => Ok(info),
-        Err(web_err) => match check_latest_api() {
-            Ok(info) => Ok(info),
-            Err(api_err) => Err(format!("{web_err}；API 回退失败：{api_err}")),
-        },
+        Err(e) => {
+            errors.push(format!("API 失败（{e}）"));
+            Err(errors.join("；"))
+        }
     }
 }
 

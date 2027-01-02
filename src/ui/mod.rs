@@ -316,19 +316,8 @@ impl PhotoResizerApp {
                 }
             }
         }
-        if disconnected {
-            self.update_rx = None;
-            if matches!(self.update_notice, UpdateNotice::Checking) {
-                self.update_notice = UpdateNotice::Idle;
-                if self.manual_update_check {
-                    self.logs.push("⚠ 更新检查线程意外中断".to_string());
-                }
-            } else if matches!(self.update_notice, UpdateNotice::Downloading { .. }) {
-                self.update_notice = UpdateNotice::Idle;
-                self.logs.push("✗ 更新下载线程意外中断".to_string());
-            }
-            self.manual_update_check = false;
-        }
+        // 先处理已收到的终态事件：发送线程发完事件后立即退出也会让通道返回 Disconnected，
+        // 这属于正常收尾，不能误判为“线程意外中断”。
         for ev in events {
             match ev {
                 UpdateEvent::CheckResult(Ok(Some(info))) => {
@@ -391,6 +380,18 @@ impl PhotoResizerApp {
                     self.logs.push(format!("✗ 更新下载失败：{e}"));
                 }
             }
+        }
+        // 所有事件处理完毕后若仍停在等待态，才说明后台线程确实没有发送终态事件就退出了
+        if disconnected {
+            self.update_rx = None;
+            if matches!(self.update_notice, UpdateNotice::Checking) {
+                self.update_notice = UpdateNotice::Idle;
+                self.logs.push("⚠ 更新检查线程意外中断".to_string());
+            } else if matches!(self.update_notice, UpdateNotice::Downloading { .. }) {
+                self.update_notice = UpdateNotice::Idle;
+                self.logs.push("✗ 更新下载线程意外中断".to_string());
+            }
+            self.manual_update_check = false;
         }
         self.trim_logs();
     }
@@ -1180,34 +1181,6 @@ impl eframe::App for PhotoResizerApp {
                                         }
                                     }
                                 }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let busy = self.update_rx.is_some();
-                                    let checking =
-                                        matches!(self.update_notice, UpdateNotice::Checking);
-                                    let downloading = matches!(
-                                        self.update_notice,
-                                        UpdateNotice::Downloading { .. }
-                                    );
-                                    let label = if checking && busy {
-                                        "检查中…"
-                                    } else if downloading && busy {
-                                        "更新中…"
-                                    } else {
-                                        "检查更新"
-                                    };
-                                    let check_resp = capsule_button(
-                                        ui,
-                                        label,
-                                        86.0,
-                                        30.0,
-                                        false,
-                                        !busy && !self.is_running,
-                                    )
-                                    .on_hover_text("从 GitHub 获取最新版本 Release");
-                                    if widget_activated(ui, &check_resp) {
-                                        self.start_check_update();
-                                    }
-                                });
                             });
 
                             ui.add_space(8.0);
@@ -1291,6 +1264,32 @@ impl eframe::App for PhotoResizerApp {
                                     );
                                     if widget_activated(ui, &filter_resp) {
                                         self.log_failures_only = !self.log_failures_only;
+                                    }
+                                    let busy = self.update_rx.is_some();
+                                    let checking =
+                                        matches!(self.update_notice, UpdateNotice::Checking);
+                                    let downloading = matches!(
+                                        self.update_notice,
+                                        UpdateNotice::Downloading { .. }
+                                    );
+                                    let check_label = if checking && busy {
+                                        "检查中…"
+                                    } else if downloading && busy {
+                                        "更新中…"
+                                    } else {
+                                        "检查更新"
+                                    };
+                                    let check_resp = capsule_button(
+                                        ui,
+                                        check_label,
+                                        78.0,
+                                        24.0,
+                                        false,
+                                        !busy && !self.is_running,
+                                    )
+                                    .on_hover_text("从 GitHub 获取最新版本 Release");
+                                    if widget_activated(ui, &check_resp) {
+                                        self.start_check_update();
                                     }
                                     if self.is_running
                                         && let Some(st) = self.job_started
