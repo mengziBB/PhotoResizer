@@ -1,31 +1,45 @@
 use super::*;
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[inline(always)]
 pub(super) fn div_255_exact(x: u32) -> u8 {
     ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
 /// 返回自有 RGB 缓冲（避免与 ThreadScratch 的 &mut 借用冲突）；带透明通道时按白底合成
-pub(super) fn flatten_to_white_rgb(img: DynamicImage) -> (u32, u32, Vec<u8>) {
+pub(super) fn flatten_to_white_rgb(img: DynamicImage) -> Result<(u32, u32, Vec<u8>), String> {
     match img {
         DynamicImage::ImageRgb8(rgb) => {
             let (w, h) = rgb.dimensions();
-            (w, h, rgb.into_raw())
+            Ok((w, h, rgb.into_raw()))
         }
         DynamicImage::ImageRgba8(rgba) => blend_rgba_on_white(rgba),
         other if other.color().has_alpha() => blend_rgba_on_white(other.to_rgba8()),
         other => {
             let rgb = other.to_rgb8();
             let (w, h) = rgb.dimensions();
-            (w, h, rgb.into_raw())
+            Ok((w, h, rgb.into_raw()))
         }
     }
 }
 
-pub(super) fn blend_rgba_on_white(rgba: image::RgbaImage) -> (u32, u32, Vec<u8>) {
+pub(super) fn blend_rgba_on_white(rgba: image::RgbaImage) -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h) = rgba.dimensions();
     let src = rgba.as_raw();
-    let mut dst = vec![0u8; (w as usize) * (h as usize) * 3];
+    let need = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| "图片尺寸过大，RGB 缓冲长度溢出".to_string())?;
+    // 用 try_reserve 分配：失败返回错误日志，绝不让 Vec 分配失败 abort 整个进程
+    let mut dst: Vec<u8> = Vec::new();
+    dst.try_reserve_exact(need).map_err(|_| {
+        format!(
+            "内存不足，无法分配透明白底合成缓冲（需要 {:.1} MB）",
+            need as f64 / 1_048_576.0
+        )
+    })?;
+    dst.resize(need, 0);
     for (s, d) in src
         .as_chunks::<4>()
         .0
@@ -39,17 +53,34 @@ pub(super) fn blend_rgba_on_white(rgba: image::RgbaImage) -> (u32, u32, Vec<u8>)
         d[1] = div_255_exact(s[1] as u32 * a + white_term);
         d[2] = div_255_exact(s[2] as u32 * a + white_term);
     }
-    (w, h, dst)
+    Ok((w, h, dst))
 }
 
-/// 与最终文件同目录的临时文件路径，避免跨盘 rename 失败
+/// 与最终文件同目录的临时文件路径：PID + 全局递增序号，确保并发/残留任务绝不撞名
 pub(super) fn temp_output_path(final_path: &Path) -> PathBuf {
     let mut name = final_path
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".{}.tmp", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     final_path.with_file_name(name)
+}
+
+/// Windows 下覆盖已存在文件时可能被缩略图/杀软短暂占用，失败时短暂退避重试
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    const DELAYS_MS: [u64; 3] = [0, 50, 150];
+    let mut last_err = None;
+    for delay in DELAYS_MS {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -159,7 +190,7 @@ pub(super) fn save_with_dpi(
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, save_path) {
+    if let Err(e) = rename_with_retry(&tmp_path, save_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("保存输出文件失败: {e}"));
     }
@@ -186,7 +217,7 @@ pub(super) fn write_bytes_atomic(save_path: &Path, bytes: &[u8]) -> Result<(), S
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp_path, save_path) {
+    if let Err(e) = rename_with_retry(&tmp_path, save_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("保存输出文件失败: {e}"));
     }
@@ -575,5 +606,8 @@ mod tests {
         assert!(name.starts_with("photo.jpg"));
         assert!(name.ends_with(".tmp"));
         assert_eq!(p.parent().unwrap(), Path::new("dir"));
+        // 每次调用序号递增，并发/残留任务不会撞同一临时文件
+        let p2 = temp_output_path(Path::new("dir/photo.jpg"));
+        assert_ne!(p, p2);
     }
 }

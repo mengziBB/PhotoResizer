@@ -173,7 +173,16 @@ pub fn presets_config_path() -> PathBuf {
 
 /// 损坏文件备份为 `xxx.json.bak`，返回备份路径（失败返回 None）
 fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
-    let bak = path.with_extension("json.bak");
+    // 不覆盖已有备份：presets.json.bak、presets.json.bak.1、.2 … 依次顺延，最多尝试 99 次
+    let mut bak = path.with_extension("json.bak");
+    let mut n = 1u32;
+    while bak.exists() && n < 100 {
+        bak = path.with_extension(format!("json.bak.{n}"));
+        n += 1;
+    }
+    if bak.exists() {
+        return None;
+    }
     fs::copy(path, &bak).ok().map(|_| bak)
 }
 
@@ -379,6 +388,15 @@ mod tests {
         let bak = dir.join("presets.json.bak");
         assert!(bak.exists());
         assert_eq!(fs::read_to_string(&bak).unwrap(), "{broken json");
+        // 第二次损坏不得覆盖第一份备份，应生成 .bak.1
+        fs::write(&path, "{broken again").unwrap();
+        let (_, warn2) = load_presets_checked(&path);
+        assert!(warn2.unwrap().contains("presets.json.bak.1"));
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{broken json");
+        assert_eq!(
+            fs::read_to_string(dir.join("presets.json.bak.1")).unwrap(),
+            "{broken again"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

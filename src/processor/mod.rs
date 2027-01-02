@@ -19,6 +19,7 @@ const SUPPORTED_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "webp"];
 const IO_BUF_SIZE: usize = 1024 * 1024; // 1 MiB 顺序写缓冲
 const MAX_INPUT_SIDE: u32 = 30000; // 单张输入图片最大边长，防止异常尺寸耗尽内存
 const MAX_INPUT_ALLOC: u64 = 1024 * 1024 * 1024; // 单张图片解码最大分配 1 GiB
+const MAX_INPUT_FILE_BYTES: u64 = 256 * 1024 * 1024; // 单个输入文件体积上限 256 MB，防止异常大文件耗尽内存
 // JPEG / 有损 WebP 质量由 JobConfig.jpeg_quality 传入（界面默认 90，可在设置中调整）
 const REPAINT_THROTTLE_MS: u64 = 33;
 
@@ -328,7 +329,15 @@ fn process_single_image(
     scratch.read_buf.clear();
     let mut file = File::open(img_path).map_err(|e| format!("打开失败: {e}"))?;
     if let Ok(meta) = file.metadata() {
-        let len = meta.len() as usize;
+        let file_len = meta.len();
+        if file_len > MAX_INPUT_FILE_BYTES {
+            return Err(format!(
+                "文件过大：{:.1} MB，超过单文件上限 {} MB，已跳过",
+                file_len as f64 / 1_048_576.0,
+                MAX_INPUT_FILE_BYTES / 1_048_576
+            ));
+        }
+        let len = file_len as usize;
         // 只预留容量，绝不改变 len：read_buf 已被 clear，read_to_end 从 0 位置写入
         if scratch.read_buf.capacity() < len {
             scratch
@@ -368,9 +377,11 @@ fn process_single_image(
     if let Some(o) = orientation {
         decoded.apply_orientation(o);
     }
-    let has_alpha = decoded.color().has_alpha();
+    let decoded_color = decoded.color();
+    let is_rgb8 = decoded_color == image::ColorType::Rgb8;
+    let has_alpha = decoded_color.has_alpha();
 
-    let (orig_w, orig_h, mut owned_rgb) = flatten_to_white_rgb(decoded);
+    let (orig_w, orig_h, mut owned_rgb) = flatten_to_white_rgb(decoded)?;
     if orig_w == 0 || orig_h == 0 {
         return Err("图片尺寸无效".to_string());
     }
@@ -531,6 +542,7 @@ fn process_single_image(
         None | Some(image::metadata::Orientation::NoTransforms)
     );
     if target_kind == OutTarget::Src
+        && is_rgb8
         && !has_alpha
         && exif_color_note.is_empty()
         && orientation_is_normal
