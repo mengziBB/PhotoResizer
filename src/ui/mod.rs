@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Mesh, Pos2, Rect,
@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use crate::model::{
     AppSettings, JobConfig, MAX_DPI, MAX_SIDE, PresetId, PresetSpec, WorkerEvent,
-    load_presets_checked, load_settings, presets_config_path, save_presets, save_settings,
+    load_presets_checked, load_settings_checked, presets_config_path, save_presets, save_settings,
     settings_config_path, validate_output_dims,
 };
 use crate::processor::{scan_images, spawn_batch_job};
@@ -41,9 +41,21 @@ const GLASS_PILL_HOVER: Color32 = Color32::from_rgb(226, 238, 255);
 
 // JPG / 有损 WebP 输出质量档位（默认 90：画质与体积的平衡点，持久化在 settings.json）
 const JPEG_QUALITY_OPTIONS: &[(u8, &str, &str)] = &[
-    (80, "标准 80", "文件最小，适合屏幕浏览、社交分享；放大细看有轻微压缩痕迹"),
-    (90, "推荐 90", "画质与体积黄金平衡（默认）：日常冲印与高清屏观看几乎无损"),
-    (100, "极限 100", "保留全部细节与原图噪点，文件最大（体积可能膨胀 2–4 倍）"),
+    (
+        80,
+        "标准 80",
+        "文件最小，适合屏幕浏览、社交分享；放大细看有轻微压缩痕迹",
+    ),
+    (
+        90,
+        "推荐 90",
+        "画质与体积黄金平衡（默认）：日常冲印与高清屏观看几乎无损",
+    ),
+    (
+        100,
+        "极限 100",
+        "保留全部细节与原图噪点，文件最大（体积可能膨胀 2–4 倍）",
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -90,7 +102,7 @@ impl PhotoResizerApp {
     pub fn new(initial_dir: PathBuf) -> Self {
         let config_path = presets_config_path();
         let settings_path = settings_config_path();
-        let settings = load_settings(&settings_path);
+        let (settings, settings_warning) = load_settings_checked(&settings_path);
         let (presets, preset_warning) = load_presets_checked(&config_path);
         let default_preset = presets[0].clone();
         let files = scan_images(&initial_dir);
@@ -99,6 +111,9 @@ impl PhotoResizerApp {
             files.len(),
             settings.jpeg_quality,
         )];
+        if let Some(w) = settings_warning {
+            logs.push(format!("⚠ {w}"));
+        }
         if let Some(w) = preset_warning {
             logs.push(format!("⚠ {w}"));
         }
@@ -205,7 +220,8 @@ impl PhotoResizerApp {
         }
 
         if new_long == cur.long_edge && new_short == cur.short_edge && new_dpi == cur.dpi {
-            self.logs.push(format!("ℹ 「{}」参数未修改，无需保存。", cur.label));
+            self.logs
+                .push(format!("ℹ 「{}」参数未修改，无需保存。", cur.label));
             return;
         }
 
@@ -251,7 +267,8 @@ impl PhotoResizerApp {
 
     fn refresh_scan(&mut self) {
         self.files = scan_images(&self.current_dir);
-        self.logs.push(format!("↻ 重新扫描：发现 {} 张图片", self.files.len()));
+        self.logs
+            .push(format!("↻ 重新扫描：发现 {} 张图片", self.files.len()));
         self.trim_logs();
     }
 
@@ -287,7 +304,11 @@ impl PhotoResizerApp {
             }
         } else {
             let d = self.current_dir.join("已处理");
-            if d.exists() { d } else { self.current_dir.clone() }
+            if d.exists() {
+                d
+            } else {
+                self.current_dir.clone()
+            }
         };
         let _ = Command::new("explorer").arg(open_path).spawn();
     }
@@ -353,8 +374,7 @@ impl PhotoResizerApp {
         self.logs.clear();
         self.logs.push(format!(
             "🚀 启动处理 · Lanczos3 高画质缩放 · JPEG 质量 {}% · 共 {} 张",
-            self.jpeg_quality,
-            self.total_count
+            self.jpeg_quality, self.total_count
         ));
         let bmp_count = self
             .files
@@ -389,7 +409,11 @@ impl PhotoResizerApp {
         if let Some(rx) = &self.rx {
             while let Ok(evt) = rx.try_recv() {
                 match evt {
-                    WorkerEvent::ItemDone { ok, filename, detail } => {
+                    WorkerEvent::ItemDone {
+                        ok,
+                        filename,
+                        detail,
+                    } => {
                         self.done_count += 1;
                         if ok {
                             self.ok_count += 1;
@@ -618,273 +642,340 @@ impl eframe::App for PhotoResizerApp {
                     .id_salt("main_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                if modal_open {
-                    ui.disable();
-                }
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                        if modal_open {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
 
-                // ── 目录选择毛玻璃卡片 ──
-                glass_card(ui, |ui| {
-                    // 第一行：说明文字 + 当前目录路径
-                    ui.label(RichText::new("工作目录（支持直接拖入文件夹）").size(11.5).color(C_SUB));
-                    let dir_str = self.current_dir.to_string_lossy();
-                    let short = shorten_path(&dir_str, 46);
-                    ui.label(RichText::new(short).size(13.5).strong().color(C_INK))
-                        .on_hover_text(dir_str.as_ref());
-
-                    ui.add_space(6.0);
-
-                    // 第二行：待处理数量（左）· 刷新（中）· 选择文件夹（右）
-                    let row_h = 44.0;
-                    let cell_w = ui.available_width() / 3.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(cell_w, row_h),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                draw_count_badge(ui, &format!("{} 张待处理", self.files.len()));
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(cell_w, row_h),
-                            Layout::top_down(Align::Center),
-                            |ui| {
-                                let refresh_w = 140.0_f32.min((cell_w - 8.0).max(96.0));
-                                let r = capsule_button(ui, "刷新", refresh_w, row_h, false, !self.is_running);
-                                if widget_activated(ui, &r) {
-                                    self.refresh_scan();
-                                }
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(cell_w, row_h),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                let pick_w = 180.0_f32.min((cell_w - 4.0).max(120.0));
-                                let r = capsule_button(ui, "选择文件夹", pick_w, row_h, true, !self.is_running);
-                                if widget_activated(ui, &r) {
-                                    self.pick_folder();
-                                }
-                            },
-                        );
-                    });
-                });
-
-                // ── 常用尺寸预设胶囊网格（未选中态也有清晰胶囊边框）──
-                glass_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("常用尺寸预设").size(13.5).strong().color(C_INK));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // ── 目录选择毛玻璃卡片 ──
+                        glass_card(ui, |ui| {
+                            // 第一行：说明文字 + 当前目录路径
                             ui.label(
-                                RichText::new("1寸/2寸 默认 1500 DPI · 微调后可点「保存」")
-                                    .size(11.2)
+                                RichText::new("工作目录（支持直接拖入文件夹）")
+                                    .size(11.5)
                                     .color(C_SUB),
                             );
+                            let dir_str = self.current_dir.to_string_lossy();
+                            let short = shorten_path(&dir_str, 46);
+                            ui.label(RichText::new(short).size(13.5).strong().color(C_INK))
+                                .on_hover_text(dir_str.as_ref());
+
+                            ui.add_space(6.0);
+
+                            // 第二行：待处理数量（左）· 刷新（中）· 选择文件夹（右）
+                            let row_h = 44.0;
+                            let cell_w = ui.available_width() / 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cell_w, row_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        draw_count_badge(
+                                            ui,
+                                            &format!("{} 张待处理", self.files.len()),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cell_w, row_h),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        let refresh_w = 140.0_f32.min((cell_w - 8.0).max(96.0));
+                                        let r = capsule_button(
+                                            ui,
+                                            "刷新",
+                                            refresh_w,
+                                            row_h,
+                                            false,
+                                            !self.is_running,
+                                        );
+                                        if widget_activated(ui, &r) {
+                                            self.refresh_scan();
+                                        }
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cell_w, row_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let pick_w = 180.0_f32.min((cell_w - 4.0).max(120.0));
+                                        let r = capsule_button(
+                                            ui,
+                                            "选择文件夹",
+                                            pick_w,
+                                            row_h,
+                                            true,
+                                            !self.is_running,
+                                        );
+                                        if widget_activated(ui, &r) {
+                                            self.pick_folder();
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
-                    ui.add_space(5.0);
 
-                    let avail = ui.available_width();
-                    let cols = 3usize;
-                    let gap = 9.0;
-                    let chip_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let chip_h = 48.0;
+                        // ── 常用尺寸预设胶囊网格（未选中态也有清晰胶囊边框）──
+                        glass_card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("常用尺寸预设")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(C_INK),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("1寸/2寸 默认 1500 DPI · 微调后可点「保存」")
+                                            .size(11.2)
+                                            .color(C_SUB),
+                                    );
+                                });
+                            });
+                            ui.add_space(5.0);
 
-                    let presets_snapshot = self.presets.clone();
-                    let mut clicked_spec: Option<PresetSpec> = None;
+                            let avail = ui.available_width();
+                            let cols = 3usize;
+                            let gap = 9.0;
+                            let chip_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                            let chip_h = 48.0;
 
-                    for chunk in presets_snapshot.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for spec in chunk {
-                                let active = self.selected_preset == spec.id;
-                                let is_dirty = active && dirty;
-                                let chip_resp = preset_capsule_chip(
+                            let presets_snapshot = self.presets.clone();
+                            let mut clicked_spec: Option<PresetSpec> = None;
+
+                            for chunk in presets_snapshot.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for spec in chunk {
+                                        let active = self.selected_preset == spec.id;
+                                        let is_dirty = active && dirty;
+                                        let chip_resp = preset_capsule_chip(
+                                            ui,
+                                            spec,
+                                            chip_w,
+                                            chip_h,
+                                            active,
+                                            is_dirty,
+                                            !self.is_running,
+                                        );
+                                        if widget_activated(ui, &chip_resp) {
+                                            clicked_spec = Some(spec.clone());
+                                        }
+                                    }
+                                });
+                            }
+
+                            if let Some(spec) = clicked_spec {
+                                self.apply_preset(&spec);
+                            }
+                        });
+
+                        // ── 参数胶囊输入区（原 JPG 质量位置改为「保存」按钮）──
+                        glass_card(ui, |ui| {
+                            let is_auto = self.selected_preset == PresetId::CustomLongAuto;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("长边 (px)").size(11.5).color(C_SUB));
+                                    pill_text_input(
+                                        ui,
+                                        &mut self.long_edge_text,
+                                        114.0,
+                                        !self.is_running,
+                                    );
+                                });
+
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("短边 (px)").size(11.5).color(C_SUB));
+                                    pill_text_input(
+                                        ui,
+                                        &mut self.short_edge_text,
+                                        114.0,
+                                        !self.is_running && !is_auto,
+                                    );
+                                });
+
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("DPI").size(11.5).color(C_SUB));
+                                    pill_text_input(ui, &mut self.dpi_text, 92.0, !self.is_running);
+                                });
+
+                                ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
+                                    let save_label = if dirty { "保存修改*" } else { "保存" };
+                                    let save_enabled = !self.is_running && dirty;
+                                    let save_resp = save_capsule_button(
+                                        ui,
+                                        save_label,
+                                        112.0,
+                                        33.0,
+                                        save_enabled,
+                                    )
+                                    .on_hover_text(
+                                        "将当前微调后的长边 / 短边 / DPI 永久保存到所选预设",
+                                    );
+                                    if widget_activated(ui, &save_resp) {
+                                        self.request_save_preset();
+                                    }
+                                });
+                            });
+
+                            ui.add_space(7.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(RichText::new("JPG 质量").size(11.5).color(C_SUB));
+                                for (q, label, tip) in JPEG_QUALITY_OPTIONS {
+                                    let active = self.jpeg_quality == *q;
+                                    let q_resp = capsule_button(
+                                        ui,
+                                        label,
+                                        112.0,
+                                        30.0,
+                                        active,
+                                        !self.is_running,
+                                    )
+                                    .on_hover_text(*tip);
+                                    if widget_activated(ui, &q_resp) && self.jpeg_quality != *q {
+                                        self.jpeg_quality = *q;
+                                        let saved = save_settings(
+                                            &self.settings_path,
+                                            &AppSettings { jpeg_quality: *q },
+                                        );
+                                        if let Err(e) = saved {
+                                            self.log_error(e);
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                capsule_toggle_row(
                                     ui,
-                                    spec,
-                                    chip_w,
-                                    chip_h,
-                                    active,
-                                    is_dirty,
+                                    &mut self.split_orientation,
+                                    "区分横竖构图 → 分别保存到「横构图_已处理 / 竖构图_已处理」",
                                     !self.is_running,
                                 );
-                                if widget_activated(ui, &chip_resp) {
-                                    clicked_spec = Some(spec.clone());
+                            });
+                        });
+
+                        // ── 核心行动胶囊按钮 + 打开输出目录 ──
+                        ui.horizontal(|ui| {
+                            let avail = ui.available_width();
+                            let open_w = 112.0;
+                            let run_w = (avail - open_w - 10.0).max(180.0);
+                            let run_label = if self.is_running {
+                                format!("处理中... {}/{}", self.done_count, self.total_count)
+                            } else {
+                                "🚀 开始处理".to_string()
+                            };
+
+                            let run_resp = hero_gradient_capsule(
+                                ui,
+                                &run_label,
+                                run_w,
+                                48.0,
+                                !self.is_running,
+                            );
+                            if widget_activated(ui, &run_resp) {
+                                self.start_job(&ctx);
+                            }
+
+                            if self.is_running {
+                                let stop_resp =
+                                    capsule_button(ui, "■ 停止处理", open_w, 48.0, false, true);
+                                if widget_activated(ui, &stop_resp) {
+                                    self.cancel_flag.store(true, Ordering::Relaxed);
+                                    self.status_banner = "正在停止并安全收尾…".to_string();
+                                    ctx.request_repaint();
+                                }
+                            } else {
+                                let open_resp =
+                                    capsule_button(ui, "打开输出", open_w, 48.0, false, true);
+                                if widget_activated(ui, &open_resp) {
+                                    self.open_output_folder();
                                 }
                             }
                         });
-                    }
 
-                    if let Some(spec) = clicked_spec {
-                        self.apply_preset(&spec);
-                    }
-                });
-
-                // ── 参数胶囊输入区（原 JPG 质量位置改为「保存」按钮）──
-                glass_card(ui, |ui| {
-                    let is_auto = self.selected_preset == PresetId::CustomLongAuto;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("长边 (px)").size(11.5).color(C_SUB));
-                            pill_text_input(ui, &mut self.long_edge_text, 114.0, !self.is_running);
-                        });
-
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("短边 (px)").size(11.5).color(C_SUB));
-                            pill_text_input(
-                                ui,
-                                &mut self.short_edge_text,
-                                114.0,
-                                !self.is_running && !is_auto,
-                            );
-                        });
-
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("DPI").size(11.5).color(C_SUB));
-                            pill_text_input(ui, &mut self.dpi_text, 92.0, !self.is_running);
-                        });
-
-                        ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
-                            let save_label = if dirty { "保存修改*" } else { "保存" };
-                            let save_enabled = !self.is_running && dirty;
-                            let save_resp = save_capsule_button(ui, save_label, 112.0, 33.0, save_enabled)
-                                .on_hover_text("将当前微调后的长边 / 短边 / DPI 永久保存到所选预设");
-                            if widget_activated(ui, &save_resp) {
-                                self.request_save_preset();
-                            }
-                        });
-                    });
-
-                    ui.add_space(7.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(RichText::new("JPG 质量").size(11.5).color(C_SUB));
-                        for (q, label, tip) in JPEG_QUALITY_OPTIONS {
-                            let active = self.jpeg_quality == *q;
-                            let q_resp = capsule_button(ui, label, 112.0, 30.0, active, !self.is_running)
-                                .on_hover_text(*tip);
-                            if widget_activated(ui, &q_resp) && self.jpeg_quality != *q {
-                                self.jpeg_quality = *q;
-                                let saved = save_settings(
-                                    &self.settings_path,
-                                    &AppSettings { jpeg_quality: *q },
-                                );
-                                if let Err(e) = saved {
-                                    self.log_error(e);
-                                }
-                            }
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        capsule_toggle_row(
-                            ui,
-                            &mut self.split_orientation,
-                            "区分横竖构图 → 分别保存到「横构图_已处理 / 竖构图_已处理」",
-                            !self.is_running,
-                        );
-                    });
-                });
-
-                // ── 核心行动胶囊按钮 + 打开输出目录 ──
-                ui.horizontal(|ui| {
-                    let avail = ui.available_width();
-                    let open_w = 112.0;
-                    let run_w = (avail - open_w - 10.0).max(180.0);
-                    let run_label = if self.is_running {
-                        format!("处理中... {}/{}", self.done_count, self.total_count)
-                    } else {
-                        "🚀 开始处理".to_string()
-                    };
-
-                    let run_resp = hero_gradient_capsule(ui, &run_label, run_w, 48.0, !self.is_running);
-                    if widget_activated(ui, &run_resp) {
-                        self.start_job(&ctx);
-                    }
-
-                    if self.is_running {
-                        let stop_resp = capsule_button(ui, "■ 停止处理", open_w, 48.0, false, true);
-                        if widget_activated(ui, &stop_resp) {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                            self.status_banner = "正在停止并安全收尾…".to_string();
-                            ctx.request_repaint();
-                        }
-                    } else {
-                        let open_resp = capsule_button(ui, "打开输出", open_w, 48.0, false, true);
-                        if widget_activated(ui, &open_resp) {
-                            self.open_output_folder();
-                        }
-                    }
-                });
-
-                // ── 进度胶囊条 + 实时日志（所有通知统一只显示在日志列表里，不再弹出横幅）──
-                glass_card(ui, |ui| {
-                    let progress = if self.total_count > 0 {
-                        self.done_count as f32 / self.total_count as f32
-                    } else {
-                        0.0
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&self.status_banner).size(12.5).strong().color(C_INK));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let export_resp = capsule_button(ui, "导出日志", 78.0, 24.0, false, true);
-                            if widget_activated(ui, &export_resp) {
-                                self.export_log();
-                            }
-                            let filter_resp = capsule_button(
-                                ui,
-                                "仅看失败",
-                                82.0,
-                                24.0,
-                                self.log_failures_only,
-                                true,
-                            );
-                            if widget_activated(ui, &filter_resp) {
-                                self.log_failures_only = !self.log_failures_only;
-                            }
-                            if self.is_running
-                                && let Some(st) = self.job_started
-                            {
+                        // ── 进度胶囊条 + 实时日志（所有通知统一只显示在日志列表里，不再弹出横幅）──
+                        glass_card(ui, |ui| {
+                            let progress = if self.total_count > 0 {
+                                self.done_count as f32 / self.total_count as f32
+                            } else {
+                                0.0
+                            };
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{:.1}s", st.elapsed().as_secs_f32()))
-                                        .size(12.0)
-                                        .color(C_SUB),
+                                    RichText::new(&self.status_banner)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(C_INK),
                                 );
-                            }
-                        });
-                    });
-                    capsule_progress_bar(ui, progress);
-                    ui.add_space(4.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let export_resp =
+                                        capsule_button(ui, "导出日志", 78.0, 24.0, false, true);
+                                    if widget_activated(ui, &export_resp) {
+                                        self.export_log();
+                                    }
+                                    let filter_resp = capsule_button(
+                                        ui,
+                                        "仅看失败",
+                                        82.0,
+                                        24.0,
+                                        self.log_failures_only,
+                                        true,
+                                    );
+                                    if widget_activated(ui, &filter_resp) {
+                                        self.log_failures_only = !self.log_failures_only;
+                                    }
+                                    if self.is_running
+                                        && let Some(st) = self.job_started
+                                    {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.1}s",
+                                                st.elapsed().as_secs_f32()
+                                            ))
+                                            .size(12.0)
+                                            .color(C_SUB),
+                                        );
+                                    }
+                                });
+                            });
+                            capsule_progress_bar(ui, progress);
+                            ui.add_space(4.0);
 
-                    egui::ScrollArea::vertical()
-                        .max_height(110.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if self.log_failures_only
-                                && !self.logs.iter().any(|l| Self::is_keep_log_line(l))
-                            {
-                                ui.label(RichText::new("暂无失败或告警记录").size(11.5).color(C_SUB));
-                            }
-                            for line in &self.logs {
-                                if self.log_failures_only && !Self::is_keep_log_line(line) {
-                                    continue;
-                                }
-                                let color = if line.starts_with('✗') {
-                                    Color32::from_rgb(225, 29, 72)
-                                } else if line.starts_with('✓') {
-                                    Color32::from_rgb(5, 150, 105)
-                                } else {
-                                    C_SUB
-                                };
-                                ui.label(RichText::new(line).size(11.5).color(color));
-                            }
+                            egui::ScrollArea::vertical()
+                                .max_height(110.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if self.log_failures_only
+                                        && !self.logs.iter().any(|l| Self::is_keep_log_line(l))
+                                    {
+                                        ui.label(
+                                            RichText::new("暂无失败或告警记录")
+                                                .size(11.5)
+                                                .color(C_SUB),
+                                        );
+                                    }
+                                    for line in &self.logs {
+                                        if self.log_failures_only && !Self::is_keep_log_line(line) {
+                                            continue;
+                                        }
+                                        let color = if line.starts_with('✗') {
+                                            Color32::from_rgb(225, 29, 72)
+                                        } else if line.starts_with('✓') {
+                                            Color32::from_rgb(5, 150, 105)
+                                        } else {
+                                            C_SUB
+                                        };
+                                        ui.label(RichText::new(line).size(11.5).color(color));
+                                    }
+                                });
                         });
-                });
                     });
             });
 

@@ -15,15 +15,43 @@ pub(super) fn paint_youth_backdrop(painter: &egui::Painter, rect: Rect) {
     mesh.add_triangle(0, 2, 3);
     painter.add(Shape::mesh(mesh));
 
-    let orb1 = Pos2::new(rect.left() + rect.width() * 0.14, rect.top() + rect.height() * 0.16);
-    let orb2 = Pos2::new(rect.left() + rect.width() * 0.88, rect.top() + rect.height() * 0.24);
-    let orb3 = Pos2::new(rect.left() + rect.width() * 0.78, rect.top() + rect.height() * 0.86);
-    let orb4 = Pos2::new(rect.left() + rect.width() * 0.20, rect.top() + rect.height() * 0.82);
+    let orb1 = Pos2::new(
+        rect.left() + rect.width() * 0.14,
+        rect.top() + rect.height() * 0.16,
+    );
+    let orb2 = Pos2::new(
+        rect.left() + rect.width() * 0.88,
+        rect.top() + rect.height() * 0.24,
+    );
+    let orb3 = Pos2::new(
+        rect.left() + rect.width() * 0.78,
+        rect.top() + rect.height() * 0.86,
+    );
+    let orb4 = Pos2::new(
+        rect.left() + rect.width() * 0.20,
+        rect.top() + rect.height() * 0.82,
+    );
 
-    painter.circle_filled(orb1, 130.0, Color32::from_rgba_premultiplied(125, 211, 252, 55));
-    painter.circle_filled(orb2, 115.0, Color32::from_rgba_premultiplied(244, 114, 182, 48));
-    painter.circle_filled(orb3, 145.0, Color32::from_rgba_premultiplied(167, 139, 250, 44));
-    painter.circle_filled(orb4, 100.0, Color32::from_rgba_premultiplied(110, 231, 183, 46));
+    painter.circle_filled(
+        orb1,
+        130.0,
+        Color32::from_rgba_premultiplied(125, 211, 252, 55),
+    );
+    painter.circle_filled(
+        orb2,
+        115.0,
+        Color32::from_rgba_premultiplied(244, 114, 182, 48),
+    );
+    painter.circle_filled(
+        orb3,
+        145.0,
+        Color32::from_rgba_premultiplied(167, 139, 250, 44),
+    );
+    painter.circle_filled(
+        orb4,
+        100.0,
+        Color32::from_rgba_premultiplied(110, 231, 183, 46),
+    );
 }
 
 pub(super) fn glass_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
@@ -48,7 +76,12 @@ pub(super) fn draw_count_badge(ui: &mut Ui, text: &str) {
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.0).strong().color(Color32::from_rgb(2, 132, 199)));
+            ui.label(
+                RichText::new(text)
+                    .size(13.0)
+                    .strong()
+                    .color(Color32::from_rgb(2, 132, 199)),
+            );
         });
 }
 
@@ -67,14 +100,16 @@ pub(super) fn capsule_button(
     accent: bool,
     enabled: bool,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     if resp.has_focus() && enabled {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -97,15 +132,28 @@ pub(super) fn capsule_button(
         } else {
             C_INDIGO
         };
-        (base, Color32::from_rgba_premultiplied(255, 255, 255, 210), Color32::WHITE)
+        (
+            base,
+            Color32::from_rgba_premultiplied(255, 255, 255, 210),
+            Color32::WHITE,
+        )
     } else {
-        let base = if resp.hovered() { GLASS_PILL_HOVER } else { GLASS_PILL };
+        let base = if resp.hovered() {
+            GLASS_PILL_HOVER
+        } else {
+            GLASS_PILL
+        };
         (base, CHIP_UNSELECTED_BORDER, C_INK)
     };
 
     let radius = CornerRadius::same((height / 2.0) as u8);
     painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.5, stroke_col), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.5, stroke_col),
+        StrokeKind::Inside,
+    );
     let font_size = if height >= 40.0 { 15.5 } else { 13.0 };
     painter.text(
         rect.center(),
@@ -124,14 +172,16 @@ pub(super) fn save_capsule_button(
     height: f32,
     enabled: bool,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     if resp.has_focus() && enabled {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -145,7 +195,10 @@ pub(super) fn save_capsule_button(
 
     if enabled {
         let (l, r) = if resp.hovered() {
-            (Color32::from_rgb(245, 158, 11), Color32::from_rgb(244, 114, 182))
+            (
+                Color32::from_rgb(245, 158, 11),
+                Color32::from_rgb(244, 114, 182),
+            )
         } else {
             (C_AMBER, C_PINK)
         };
@@ -191,14 +244,23 @@ pub(super) fn preset_capsule_chip(
     dirty: bool,
     enabled: bool,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let a11y_label = format!("{} {}", spec.label, spec.sub_label());
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::accesskit::Role::RadioButton, enabled, selected, &a11y_label)
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::RadioButton,
+            enabled,
+            selected,
+            &a11y_label,
+        )
     });
     if resp.has_focus() && enabled {
         ui.painter().rect_stroke(
@@ -220,7 +282,12 @@ pub(super) fn preset_capsule_chip(
     if selected {
         paint_horizontal_gradient_pill(painter, rect, C_CYAN, C_INDIGO, radius);
         let stroke_col = if dirty { C_AMBER } else { Color32::WHITE };
-        painter.rect_stroke(rect, radius, Stroke::new(2.2, stroke_col), StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(2.2, stroke_col),
+            StrokeKind::Inside,
+        );
         painter.text(
             Pos2::new(rect.center().x, rect.center().y - 7.5),
             Align2::CENTER_CENTER,
@@ -275,14 +342,16 @@ pub(super) fn hero_gradient_capsule(
     height: f32,
     enabled: bool,
 ) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, enabled, label));
     if resp.has_focus() && enabled {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -295,11 +364,20 @@ pub(super) fn hero_gradient_capsule(
     let radius = CornerRadius::same((height / 2.0) as u8);
 
     let (c_left, c_right) = if !enabled {
-        (Color32::from_rgb(148, 163, 184), Color32::from_rgb(191, 203, 224))
+        (
+            Color32::from_rgb(148, 163, 184),
+            Color32::from_rgb(191, 203, 224),
+        )
     } else if resp.is_pointer_button_down_on() {
-        (Color32::from_rgb(37, 99, 235), Color32::from_rgb(219, 39, 119))
+        (
+            Color32::from_rgb(37, 99, 235),
+            Color32::from_rgb(219, 39, 119),
+        )
     } else if resp.hovered() {
-        (Color32::from_rgb(56, 189, 248), Color32::from_rgb(244, 114, 182))
+        (
+            Color32::from_rgb(56, 189, 248),
+            Color32::from_rgb(244, 114, 182),
+        )
     } else {
         (C_INDIGO, C_PINK)
     };
@@ -413,17 +491,20 @@ pub(super) fn capsule_toggle_row(ui: &mut Ui, value: &mut bool, label: &str, ena
                     rect.left() + 15.0
                 };
                 painter.circle_filled(Pos2::new(knob_x, rect.center().y), 11.0, Color32::WHITE);
-                ui.label(
-                    RichText::new(label)
-                        .size(14.5)
-                        .strong()
-                        .color(if enabled { C_INK } else { C_SUB }),
-                );
+                ui.label(RichText::new(label).size(14.5).strong().color(if enabled {
+                    C_INK
+                } else {
+                    C_SUB
+                }));
             });
         });
 
     let rect = inner.response.rect;
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let resp = ui.interact(rect, ui.scope_id().with("split_orientation_toggle"), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -449,11 +530,15 @@ pub(super) fn capsule_progress_bar(ui: &mut Ui, progress: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let radius = CornerRadius::same(5);
-    ui.painter()
-        .rect_filled(rect, radius, Color32::from_rgba_premultiplied(219, 234, 254, 220));
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        Color32::from_rgba_premultiplied(219, 234, 254, 220),
+    );
     let p = progress.clamp(0.0, 1.0);
     if p > 0.0 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new((rect.width() * p).max(10.0), height));
+        let fill_rect =
+            Rect::from_min_size(rect.min, Vec2::new((rect.width() * p).max(10.0), height));
         paint_horizontal_gradient_pill(ui.painter(), fill_rect, C_CYAN, C_PINK, radius);
     }
 }

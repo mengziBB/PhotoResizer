@@ -4,6 +4,7 @@ fn main() {
         res.set_icon("assets/app_icon.ico");
         res.set("FileDescription", "照片尺寸调整工具");
         res.set("ProductName", "照片尺寸调整工具");
-        res.compile().expect("Failed to embed Windows icon resource");
+        res.compile()
+            .expect("Failed to embed Windows icon resource");
     }
 }

@@ -16,7 +16,9 @@ pub fn validate_output_dims(w: u32, h: u32) -> Result<(), String> {
         return Err("输出尺寸无效（宽高必须大于 0）".to_string());
     }
     if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(format!("输出尺寸过大：单边不能超过 {MAX_SIDE} px（当前 {w}×{h}）"));
+        return Err(format!(
+            "输出尺寸过大：单边不能超过 {MAX_SIDE} px（当前 {w}×{h}）"
+        ));
     }
     let pixels = w as u64 * h as u64;
     if pixels > MAX_PIXELS {
@@ -73,18 +75,90 @@ impl PresetSpec {
 
 pub fn default_presets() -> Vec<PresetSpec> {
     vec![
-        PresetSpec { id: PresetId::Inch1,   label: "1寸".into(),   long_edge: 2067, short_edge: Some(1476), dpi: 1500 },
-        PresetSpec { id: PresetId::Inch2,   label: "2寸".into(),   long_edge: 2835, short_edge: Some(1949), dpi: 1500 },
-        PresetSpec { id: PresetId::Inch4,   label: "4寸".into(),   long_edge: 1200, short_edge: Some(900),  dpi: 300 },
-        PresetSpec { id: PresetId::Inch5,   label: "5寸".into(),   long_edge: 1535, short_edge: Some(1063), dpi: 300 },
-        PresetSpec { id: PresetId::Inch6,   label: "6寸".into(),   long_edge: 1800, short_edge: Some(1200), dpi: 300 },
-        PresetSpec { id: PresetId::Large6,  label: "大6寸".into(), long_edge: 1800, short_edge: Some(1350), dpi: 300 },
-        PresetSpec { id: PresetId::Inch7,   label: "7寸".into(),   long_edge: 2100, short_edge: Some(1500), dpi: 300 },
-        PresetSpec { id: PresetId::Inch8,   label: "8寸".into(),   long_edge: 2400, short_edge: Some(1800), dpi: 300 },
-        PresetSpec { id: PresetId::Small12, label: "小12寸".into(), long_edge: 3543, short_edge: Some(2362), dpi: 300 },
-        PresetSpec { id: PresetId::Inch16,  label: "16寸".into(),  long_edge: 4800, short_edge: Some(3600), dpi: 300 },
-        PresetSpec { id: PresetId::CustomFit,      label: "自定义尺寸".into(), long_edge: 1200, short_edge: Some(900), dpi: 300 },
-        PresetSpec { id: PresetId::CustomLongAuto, label: "自定义长边".into(), long_edge: 3500, short_edge: None,      dpi: 300 },
+        PresetSpec {
+            id: PresetId::Inch1,
+            label: "1寸".into(),
+            long_edge: 2067,
+            short_edge: Some(1476),
+            dpi: 1500,
+        },
+        PresetSpec {
+            id: PresetId::Inch2,
+            label: "2寸".into(),
+            long_edge: 2835,
+            short_edge: Some(1949),
+            dpi: 1500,
+        },
+        PresetSpec {
+            id: PresetId::Inch4,
+            label: "4寸".into(),
+            long_edge: 1200,
+            short_edge: Some(900),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Inch5,
+            label: "5寸".into(),
+            long_edge: 1535,
+            short_edge: Some(1063),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Inch6,
+            label: "6寸".into(),
+            long_edge: 1800,
+            short_edge: Some(1200),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Large6,
+            label: "大6寸".into(),
+            long_edge: 1800,
+            short_edge: Some(1350),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Inch7,
+            label: "7寸".into(),
+            long_edge: 2100,
+            short_edge: Some(1500),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Inch8,
+            label: "8寸".into(),
+            long_edge: 2400,
+            short_edge: Some(1800),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Small12,
+            label: "小12寸".into(),
+            long_edge: 3543,
+            short_edge: Some(2362),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::Inch16,
+            label: "16寸".into(),
+            long_edge: 4800,
+            short_edge: Some(3600),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::CustomFit,
+            label: "自定义尺寸".into(),
+            long_edge: 1200,
+            short_edge: Some(900),
+            dpi: 300,
+        },
+        PresetSpec {
+            id: PresetId::CustomLongAuto,
+            label: "自定义长边".into(),
+            long_edge: 3500,
+            short_edge: None,
+            dpi: 300,
+        },
     ]
 }
 
@@ -97,7 +171,13 @@ pub fn presets_config_path() -> PathBuf {
         .join("presets.json")
 }
 
-/// 读取 EXE 同目录的 presets.json；文件不存在静默用默认预设，损坏时回退默认并返回告警
+/// 损坏文件备份为 `xxx.json.bak`，返回备份路径（失败返回 None）
+fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let bak = path.with_extension("json.bak");
+    fs::copy(path, &bak).ok().map(|_| bak)
+}
+
+/// 读取 EXE 同目录的 presets.json；文件不存在静默用默认预设，损坏时备份 `.bak` 并回退默认
 pub fn load_presets_checked(path: &Path) -> (Vec<PresetSpec>, Option<String>) {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -112,10 +192,15 @@ pub fn load_presets_checked(path: &Path) -> (Vec<PresetSpec>, Option<String>) {
     let saved = match serde_json::from_str::<Vec<PresetSpec>>(&raw) {
         Ok(saved) => saved,
         Err(_) => {
-            return (
-                default_presets(),
-                Some("presets.json 内容损坏，已回退为默认预设（原文件保留未改动）".to_string()),
-            );
+            let msg = match backup_corrupt_file(path) {
+                Some(bak) => format!(
+                    "presets.json 内容损坏，已回退为默认预设；损坏文件已备份为 {}",
+                    bak.file_name().unwrap_or(bak.as_os_str()).to_string_lossy()
+                ),
+                None => "presets.json 内容损坏，已回退为默认预设（备份失败，原文件保留未改动）"
+                    .to_string(),
+            };
+            return (default_presets(), Some(msg));
         }
     };
 
@@ -157,22 +242,48 @@ pub fn settings_config_path() -> PathBuf {
     presets_config_path().with_file_name("settings.json")
 }
 
-/// 读取设置；文件不存在、损坏或质量值不在三档内时回退默认值
-pub fn load_settings(path: &Path) -> AppSettings {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppSettings::default();
+/// 读取设置；文件不存在静默用默认值，损坏时备份 `.bak` 并告警，质量值不在三档内回退 90
+pub fn load_settings_checked(path: &Path) -> (AppSettings, Option<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (AppSettings::default(), None);
+        }
+        Err(e) => {
+            return (
+                AppSettings::default(),
+                Some(format!("设置文件读取失败（{e}），已使用默认设置")),
+            );
+        }
     };
-    let Ok(mut s) = serde_json::from_str::<AppSettings>(&raw) else {
-        return AppSettings::default();
+    let mut s = match serde_json::from_str::<AppSettings>(&raw) {
+        Ok(s) => s,
+        Err(_) => {
+            let msg = match backup_corrupt_file(path) {
+                Some(bak) => format!(
+                    "settings.json 内容损坏，已恢复默认设置；损坏文件已备份为 {}",
+                    bak.file_name().unwrap_or(bak.as_os_str()).to_string_lossy()
+                ),
+                None => "settings.json 内容损坏，已恢复默认设置（备份失败，原文件保留未改动）"
+                    .to_string(),
+            };
+            return (AppSettings::default(), Some(msg));
+        }
     };
+    let mut warn = None;
     if !matches!(s.jpeg_quality, 80 | 90 | 100) {
+        warn = Some(format!(
+            "settings.json 中 JPEG 质量 {} 不在 80/90/100 档位内，已回退为 90",
+            s.jpeg_quality
+        ));
         s.jpeg_quality = 90;
     }
-    s
+    (s, warn)
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(settings).map_err(|e| format!("序列化设置失败: {e}"))?;
     // 原子写入：先写同目录临时文件，再重命名覆盖
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入 settings.json 失败: {e}"))?;
@@ -218,8 +329,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("photoresizer_test_{tag}_{}_{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "photoresizer_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -258,6 +375,10 @@ mod tests {
         assert!(warn.is_some());
         assert_eq!(loaded[0].long_edge, default_presets()[0].long_edge);
         assert!(!dir.join("presets.json.tmp").exists());
+        // 损坏文件应自动备份为 presets.json.bak
+        let bak = dir.join("presets.json.bak");
+        assert!(bak.exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{broken json");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -265,13 +386,18 @@ mod tests {
     fn settings_roundtrip_and_fallback() {
         let dir = temp_dir("settings");
         let path = dir.join("settings.json");
-        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        assert_eq!(load_settings_checked(&path).0.jpeg_quality, 90);
         save_settings(&path, &AppSettings { jpeg_quality: 100 }).unwrap();
-        assert_eq!(load_settings(&path).jpeg_quality, 100);
+        assert_eq!(load_settings_checked(&path).0.jpeg_quality, 100);
         fs::write(&path, r#"{"jpeg_quality": 37}"#).unwrap();
-        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        let (s, warn) = load_settings_checked(&path);
+        assert_eq!(s.jpeg_quality, 90);
+        assert!(warn.is_some());
         fs::write(&path, "not json").unwrap();
-        assert_eq!(load_settings(&path).jpeg_quality, 90);
+        let (s, warn) = load_settings_checked(&path);
+        assert_eq!(s.jpeg_quality, 90);
+        assert!(warn.is_some());
+        assert!(dir.join("settings.json.bak").exists());
         let _ = fs::remove_dir_all(dir);
     }
 }

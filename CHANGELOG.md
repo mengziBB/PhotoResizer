@@ -1,5 +1,26 @@
 # Changelog
 
+## v4.5.0
+
+### 无损直通（核心新增）
+- 当图片尺寸已经匹配、无需缩放/白边/旋转、无透明通道且无需 EXIF AdobeRGB→sRGB 转换时，不再重新编码：
+  - JPEG：保留 ICC/量化表/熵编码数据，剥离 APP1(EXIF/XMP) 与 APP13(IPTC)，改写或插入 JFIF APP0 密度为目标 DPI
+  - PNG：剥离 eXIf / tEXt / zTXt / iTXt，重写 pHYs 并重算 CRC，IDAT 与 iCCP 原样保留
+  - BMP：仅改写文件头中的像素密度字段，像素数据原样保留
+  - WebP 因不支持写入 DPI，仍走有损重编码并在日志提示
+- 直通回退到重编码时，日志如实显示「直通重编码·未缩放」，不再误标成「16位线性光」
+- 直通产物仍采用临时文件 + 原子重命名，失败时自动清理
+
+### 文件备份与恢复
+- `presets.json` 损坏时自动复制为 `presets.json.bak` 后再回退默认预设
+- `settings.json` 损坏时自动备份为 `settings.json.bak` 并回退默认设置；质量值非法时给出日志告警
+
+### 工程质量
+- CI 新增 `cargo fmt --all -- --check` 与 `cargo clippy --all-targets -- -D warnings` 静态检查
+- CI 构建产物统一重命名为 `PhotoResizer.exe` 后上传
+- 按 rustfmt 统一代码格式，并按 clippy 建议替换若干集合 API 与合并条件判断
+- 新增 5 项测试：JPEG/PNG/BMP 无损直通改写、真实流程尺寸匹配直通、预设/设置损坏备份（测试总数 21 项）
+
 ## v4.4.2
 
 - EXIF ColorSpace 解析按规范经 IFD0 的 ExifIFDPointer (0x8769) 跳转 ExifIFD 读取，IFD0 直接值作为兜底；偏移计算全部 checked，损坏 EXIF 不再可能溢出

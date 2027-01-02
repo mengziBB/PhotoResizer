@@ -47,15 +47,28 @@ pub(super) fn resize_best_lanczos3(
 ) -> Result<(), String> {
     let src_samples = (src_w as usize) * (src_h as usize) * 3;
     if prefer_linear {
-        return resize_linear_u16_lanczos3(&owned_src[..src_samples], src_w, src_h, dst_w, dst_h, scratch);
+        return resize_linear_u16_lanczos3(
+            &owned_src[..src_samples],
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            scratch,
+        );
     }
 
     let dst_samples = (dst_w as usize) * (dst_h as usize) * 3;
     ensure_len(&mut scratch.dst_srgb, dst_samples, "目标图像缓冲")?;
-    let src_fir = FirImage::from_slice_u8(src_w, src_h, &mut owned_src[..src_samples], PixelType::U8x3)
-        .map_err(|e| format!("构造源图像失败: {e}"))?;
-    let mut dst_fir = FirImage::from_slice_u8(dst_w, dst_h, &mut scratch.dst_srgb[..dst_samples], PixelType::U8x3)
-        .map_err(|e| format!("构造目标图像失败: {e}"))?;
+    let src_fir =
+        FirImage::from_slice_u8(src_w, src_h, &mut owned_src[..src_samples], PixelType::U8x3)
+            .map_err(|e| format!("构造源图像失败: {e}"))?;
+    let mut dst_fir = FirImage::from_slice_u8(
+        dst_w,
+        dst_h,
+        &mut scratch.dst_srgb[..dst_samples],
+        PixelType::U8x3,
+    )
+    .map_err(|e| format!("构造目标图像失败: {e}"))?;
     let resize_opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     scratch
         .resizer
@@ -82,7 +95,7 @@ pub(super) fn resize_linear_u16_lanczos3(
     // sRGB u8 -> Linear u16（小端字节序，匹配本机 x86_64 U16x3 布局）
     for (&b, out_pair) in src_srgb[..src_samples]
         .iter()
-        .zip(scratch.lin_src[..src_lin_bytes].chunks_exact_mut(2))
+        .zip(scratch.lin_src[..src_lin_bytes].as_chunks_mut::<2>().0)
     {
         let le = to_lin[b as usize].to_ne_bytes();
         out_pair[0] = le[0];
@@ -119,7 +132,9 @@ pub(super) fn resize_linear_u16_lanczos3(
 
     // Linear u16 -> sRGB u8
     for (in_pair, out_b) in scratch.lin_dst[..dst_lin_bytes]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip(scratch.dst_srgb[..dst_samples].iter_mut())
     {
         let val = u16::from_ne_bytes([in_pair[0], in_pair[1]]);
@@ -132,7 +147,11 @@ pub(super) fn resize_linear_u16_lanczos3(
 /// 从 EXIF 原始字节中读取 ColorSpace (0xA001)：1=sRGB，2=Adobe RGB，65535=未校准
 /// 按 EXIF 规范优先从 IFD0 的 ExifIFDPointer (0x8769) 跳入 ExifIFD 读取；若无子表则兼容回退扫描 IFD0。
 pub(super) fn parse_exif_colorspace(exif: &[u8]) -> Option<u16> {
-    let tiff = if exif.starts_with(b"Exif\0\0") { &exif[6..] } else { exif };
+    let tiff = if exif.starts_with(b"Exif\0\0") {
+        &exif[6..]
+    } else {
+        exif
+    };
     let le = match tiff.get(0..2)? {
         b"II" => true,
         b"MM" => false,
@@ -141,12 +160,20 @@ pub(super) fn parse_exif_colorspace(exif: &[u8]) -> Option<u16> {
     let rd16 = |off: usize| -> Option<u16> {
         let end = off.checked_add(2)?;
         let s = tiff.get(off..end)?;
-        Some(if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
     };
     let rd32 = |off: usize| -> Option<u32> {
         let end = off.checked_add(4)?;
         let s = tiff.get(off..end)?;
-        Some(if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) })
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
     };
     let find_colorspace_in_ifd = |ifd_off: usize| -> Option<u16> {
         let count = rd16(ifd_off)? as usize;
@@ -232,7 +259,7 @@ pub(super) fn srgb_encode_lut_4k() -> &'static [u8; 4097] {
 pub(super) fn adobe_rgb_to_srgb_inplace(rgb: &mut [u8]) {
     let dec = adobe_rgb_decode_lut();
     let enc = srgb_encode_lut_4k();
-    for px in rgb.chunks_exact_mut(3) {
+    for px in rgb.as_chunks_mut::<3>().0 {
         let r = dec[px[0] as usize];
         let g = dec[px[1] as usize];
         let b = dec[px[2] as usize];
@@ -452,7 +479,11 @@ mod tests {
         srgb_curv.extend_from_slice(&1024u32.to_be_bytes());
         for i in 0..1024 {
             let s = i as f64 / 1023.0;
-            let lin = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+            let lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
             srgb_curv.extend_from_slice(&((lin * 65535.0).round() as u16).to_be_bytes());
         }
         assert_eq!(trc_is_srgb(&srgb_curv), Some(true));

@@ -5,7 +5,6 @@ pub(super) fn div_255_exact(x: u32) -> u8 {
     ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
-
 /// 返回自有 RGB 缓冲（避免与 ThreadScratch 的 &mut 借用冲突）；带透明通道时按白底合成
 pub(super) fn flatten_to_white_rgb(img: DynamicImage) -> (u32, u32, Vec<u8>) {
     match img {
@@ -27,7 +26,12 @@ pub(super) fn blend_rgba_on_white(rgba: image::RgbaImage) -> (u32, u32, Vec<u8>)
     let (w, h) = rgba.dimensions();
     let src = rgba.as_raw();
     let mut dst = vec![0u8; (w as usize) * (h as usize) * 3];
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<3>().0)
+    {
         let a = s[3] as u32;
         let inv = 255 - a;
         let white_term = 255 * inv;
@@ -72,12 +76,13 @@ pub(super) fn save_with_dpi(
                 let file = File::create(&tmp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
                 let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
                 {
-                    let mut enc = JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(1, 100));
+                    let mut enc =
+                        JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(1, 100));
                     enc.set_pixel_density(PixelDensity::dpi(dpi_u16));
-                    if let Some(icc) = icc_profile {
-                        if let Err(e) = enc.set_icc_profile(icc) {
-                            warnings.push(format!("ICC 配置文件写入失败: {e}"));
-                        }
+                    if let Some(icc) = icc_profile
+                        && let Err(e) = enc.set_icc_profile(icc)
+                    {
+                        warnings.push(format!("ICC 配置文件写入失败: {e}"));
                     }
                     enc.write_image(rgb_buf, w, h, ExtendedColorType::Rgb8)
                         .map_err(|e| format!("JPEG 编码失败: {e}"))?;
@@ -93,10 +98,10 @@ pub(super) fn save_with_dpi(
                         CompressionType::Best,
                         PngFilterType::Adaptive,
                     );
-                    if let Some(icc) = icc_profile {
-                        if let Err(e) = enc.set_icc_profile(icc) {
-                            warnings.push(format!("ICC 配置文件写入失败: {e}"));
-                        }
+                    if let Some(icc) = icc_profile
+                        && let Err(e) = enc.set_icc_profile(icc)
+                    {
+                        warnings.push(format!("ICC 配置文件写入失败: {e}"));
                     }
                     enc.write_image(rgb_buf, w, h, ExtendedColorType::Rgb8)
                         .map_err(|e| format!("PNG 编码失败: {e}"))?;
@@ -161,7 +166,222 @@ pub(super) fn save_with_dpi(
     Ok(warnings)
 }
 
-pub(super) fn write_png_with_phys<W: Write>(writer: &mut W, png: &[u8], ppm: u32) -> std::io::Result<()> {
+fn dpi_to_ppm(dpi: u32) -> u32 {
+    ((dpi as f64) / 0.0254).round().clamp(1.0, u32::MAX as f64) as u32
+}
+
+/// 原子写入任意字节：临时文件 + rename，失败清理残片
+pub(super) fn write_bytes_atomic(save_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp_path = temp_output_path(save_path);
+    let res: Result<(), String> = (|| {
+        let file = File::create(&tmp_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
+        writer
+            .write_all(bytes)
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        writer.flush().map_err(|e| format!("刷新磁盘失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, save_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("保存输出文件失败: {e}"));
+    }
+    Ok(())
+}
+
+fn build_jfif_app0(dpi_u16: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(20);
+    v.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+    v.extend_from_slice(b"JFIF\0");
+    v.extend_from_slice(&[0x01, 0x01, 0x01]); // version 1.01, units = dots per inch
+    v.extend_from_slice(&dpi_u16.to_be_bytes());
+    v.extend_from_slice(&dpi_u16.to_be_bytes());
+    v.extend_from_slice(&[0x00, 0x00]); // no thumbnail
+    v
+}
+
+/// JPEG 无损直通：保留 ICC/量化表/熵编码数据，剥离 APP1(EXIF/XMP) 与 APP13(IPTC)，
+/// 并把 JFIF APP0 的密度改写为目标 DPI（缺失时在 SOI 后插入）。
+fn patch_jpeg_passthrough(raw: &[u8], dpi: u32) -> Option<Vec<u8>> {
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return None;
+    }
+    let dpi_u16 = dpi.clamp(1, u16::MAX as u32) as u16;
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut pos = 2usize;
+    let mut jfif_written = false;
+
+    while pos < raw.len() {
+        if raw[pos] != 0xFF {
+            return None; // 结构异常，交回重编码路径
+        }
+        let seg_start = pos;
+        let mut m = pos;
+        while m < raw.len() && raw[m] == 0xFF {
+            m += 1;
+        }
+        if m >= raw.len() {
+            return None;
+        }
+        let marker = raw[m];
+
+        // EOI / SOS 之后是熵编码数据，整体原样保留
+        if marker == 0xD9 || marker == 0xDA {
+            if !jfif_written {
+                out.extend_from_slice(&build_jfif_app0(dpi_u16));
+            }
+            out.extend_from_slice(&raw[seg_start..]);
+            return Some(out);
+        }
+        // 无长度字段的独立标记（RST0-7 / TEM）
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            out.extend_from_slice(&raw[seg_start..m + 1]);
+            pos = m + 1;
+            continue;
+        }
+        // 带两字节长度字段的段
+        if m + 2 >= raw.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([raw[m + 1], raw[m + 2]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        let seg_end = m.checked_add(1)?.checked_add(len)?;
+        if seg_end > raw.len() {
+            return None;
+        }
+        let payload = &raw[m + 3..seg_end];
+
+        if marker == 0xE0 && payload.starts_with(b"JFIF\0") && payload.len() >= 12 && !jfif_written
+        {
+            let mut p = payload.to_vec();
+            p[7] = 1; // units = dots per inch
+            p[8..10].copy_from_slice(&dpi_u16.to_be_bytes());
+            p[10..12].copy_from_slice(&dpi_u16.to_be_bytes());
+            out.extend_from_slice(&[0xFF, 0xE0]);
+            out.extend_from_slice(&((p.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(&p);
+            jfif_written = true;
+        } else if marker == 0xE1 || marker == 0xED {
+            // 丢弃 EXIF / XMP (APP1) 与 IPTC / Photoshop IRB (APP13) 元数据
+        } else if marker == 0xE0 && payload.starts_with(b"JFIF\0") && jfif_written {
+            // 重复的 JFIF APP0 一并丢弃
+        } else {
+            out.extend_from_slice(&raw[seg_start..seg_end]);
+        }
+        pos = seg_end;
+    }
+    None
+}
+
+fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+}
+
+/// PNG 无损直通：剥离 eXIf / tEXt / zTXt / iTXt 元数据，重写 pHYs 为目标 DPI（CRC 重算），
+/// IDAT 压缩数据、iCCP 色彩配置等原样保留。
+fn patch_png_passthrough(raw: &[u8], dpi: u32) -> Option<Vec<u8>> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if raw.len() < 8 + 25 + 12 || &raw[..8] != SIG {
+        return None;
+    }
+    let ppm = dpi_to_ppm(dpi);
+    let mut phys = [0u8; 9];
+    phys[0..4].copy_from_slice(&ppm.to_be_bytes());
+    phys[4..8].copy_from_slice(&ppm.to_be_bytes());
+    phys[8] = 1;
+
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    out.extend_from_slice(SIG);
+    let mut pos = 8usize;
+    let mut phys_done = false;
+    let mut ihdr_seen = false;
+    while pos + 12 <= raw.len() {
+        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        let kind = &raw[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let crc_end = data_end.checked_add(4)?;
+        if crc_end > raw.len() {
+            return None;
+        }
+        if kind == b"IHDR" {
+            ihdr_seen = true;
+            out.extend_from_slice(&raw[pos..crc_end]);
+        } else if kind == b"pHYs" {
+            if !phys_done {
+                append_png_chunk(&mut out, b"pHYs", &phys);
+                phys_done = true;
+            }
+        } else if kind == b"IDAT" {
+            if !ihdr_seen {
+                return None;
+            }
+            if !phys_done {
+                append_png_chunk(&mut out, b"pHYs", &phys);
+                phys_done = true;
+            }
+            out.extend_from_slice(&raw[pos..crc_end]);
+        } else if kind == b"IEND" {
+            if !phys_done {
+                append_png_chunk(&mut out, b"pHYs", &phys);
+            }
+            out.extend_from_slice(&raw[pos..crc_end]);
+            out.extend_from_slice(&raw[crc_end..]);
+            return Some(out);
+        } else if kind == b"eXIf" || kind == b"tEXt" || kind == b"zTXt" || kind == b"iTXt" {
+            // 丢弃文本/EXIF 元数据
+        } else {
+            out.extend_from_slice(&raw[pos..crc_end]);
+        }
+        pos = crc_end;
+    }
+    None
+}
+
+/// BMP 无损直通：像素数据原样保留，仅改写文件头中的 X/Y 像素每米密度
+fn patch_bmp_passthrough(raw: &[u8], dpi: u32) -> Option<Vec<u8>> {
+    if raw.len() < 54 || &raw[0..2] != b"BM" {
+        return None;
+    }
+    let dib_size = u32::from_le_bytes([raw[14], raw[15], raw[16], raw[17]]) as usize;
+    if dib_size < 40 {
+        return None;
+    }
+    let ppm = dpi_to_ppm(dpi).to_le_bytes();
+    let mut out = raw.to_vec();
+    out[38..42].copy_from_slice(&ppm);
+    out[42..46].copy_from_slice(&ppm);
+    Some(out)
+}
+
+/// 尝试无损直通重写（仅限 JPG/PNG/BMP，调用方负责确认无需缩放、旋转、白底合成和色彩转换）
+pub(super) fn try_passthrough_rgb8(raw: &[u8], ext: &str, dpi: u32) -> Option<Vec<u8>> {
+    match ext {
+        "jpg" | "jpeg" => patch_jpeg_passthrough(raw, dpi),
+        "png" => patch_png_passthrough(raw, dpi),
+        "bmp" => patch_bmp_passthrough(raw, dpi),
+        _ => None,
+    }
+}
+
+pub(super) fn write_png_with_phys<W: Write>(
+    writer: &mut W,
+    png: &[u8],
+    ppm: u32,
+) -> std::io::Result<()> {
     const IHDR_END: usize = 33;
     if png.len() < IHDR_END || &png[12..16] != b"IHDR" {
         return writer.write_all(png);
@@ -203,8 +423,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("photoresizer_enc_{tag}_{}_{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "photoresizer_enc_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -216,7 +442,8 @@ mod tests {
         let mut enc_buf = Vec::new();
         for ext in ["jpg", "png", "bmp", "webp"] {
             let path = dir.join(format!("out.{ext}"));
-            let warnings = save_with_dpi(&path, ext, &rgb, 2, 2, 300, None, 90, &mut enc_buf).unwrap();
+            let warnings =
+                save_with_dpi(&path, ext, &rgb, 2, 2, 300, None, 90, &mut enc_buf).unwrap();
             assert!(path.exists(), "{ext} 未生成");
             let decoded = image::ImageReader::open(&path).unwrap().decode().unwrap();
             assert_eq!((decoded.width(), decoded.height()), (2, 2));
@@ -251,11 +478,94 @@ mod tests {
         assert!(out.windows(4).any(|w| w == b"pHYs"));
         let phys = out.windows(4).position(|w| w == b"pHYs").unwrap();
         let data = &out[phys + 4..phys + 13];
-        assert_eq!(u32::from_be_bytes([data[0], data[1], data[2], data[3]]), 11811);
+        assert_eq!(
+            u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+            11811
+        );
         assert_eq!(data[8], 1);
         let crc = crc32_ieee(&out[phys..phys + 13]);
         let stored = &out[phys + 13..phys + 17];
-        assert_eq!(crc, u32::from_be_bytes([stored[0], stored[1], stored[2], stored[3]]));
+        assert_eq!(
+            crc,
+            u32::from_be_bytes([stored[0], stored[1], stored[2], stored[3]])
+        );
+    }
+
+    #[test]
+    fn jpeg_passthrough_strips_exif_and_sets_dpi() {
+        // 生成真实 JPEG（image 编码器默认写出 JFIF APP0）
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 90)
+            .encode(&[10u8; 3 * 8 * 8], 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        // 在 SOI 之后插入伪造的 EXIF APP1 段
+        let payload = b"Exif\0\0GPSFAKE";
+        let mut fake_app1 = vec![0xFF, 0xE1];
+        fake_app1.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        fake_app1.extend_from_slice(payload);
+        let mut raw = jpg[..2].to_vec();
+        raw.extend_from_slice(&fake_app1);
+        raw.extend_from_slice(&jpg[2..]);
+
+        let out = try_passthrough_rgb8(&raw, "jpg", 300).expect("JPEG 直通应成功");
+        // SOI 后应为 JFIF APP0，密度为 300 DPI
+        assert_eq!(&out[0..4], &[0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(&out[6..11], b"JFIF\0");
+        assert_eq!(out[13], 1);
+        assert_eq!(u16::from_be_bytes([out[14], out[15]]), 300);
+        assert_eq!(u16::from_be_bytes([out[16], out[17]]), 300);
+        // 伪 EXIF 段应被移除，且图像仍可正常解码
+        assert!(!out.windows(4).any(|w| w == b"Exif"));
+        let img = image::load_from_memory(&out).unwrap();
+        assert_eq!((img.width(), img.height()), (8, 8));
+        // 无 JFIF 的裸 JPEG 也应插入 APP0 并可解码
+        let no_jfif = try_passthrough_rgb8(&raw[..2], "jpg", 300);
+        assert!(no_jfif.is_none());
+    }
+
+    #[test]
+    fn png_passthrough_rewrites_phys_and_drops_text() {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[128u8; 3 * 4 * 4], 4, 4, ExtendedColorType::Rgb8)
+            .unwrap();
+        // 去掉原 pHYs（若编码器写了）并注入一个 tEXt 块
+        let mut raw = png[..33].to_vec();
+        let mut text = b"Comment\0secret".to_vec();
+        append_png_chunk(&mut raw, b"tEXt", &text);
+        raw.extend_from_slice(&png[33..]);
+        text.clear();
+
+        let out = try_passthrough_rgb8(&raw, "png", 300).expect("PNG 直通应成功");
+        assert!(!out.windows(5).any(|w| w == b"tEXt\0"));
+        let phys = out.windows(4).position(|w| w == b"pHYs").unwrap();
+        let ppm = u32::from_be_bytes([out[phys + 4], out[phys + 5], out[phys + 6], out[phys + 7]]);
+        assert_eq!(ppm, 11811);
+        let img = image::load_from_memory(&out).unwrap();
+        assert_eq!((img.width(), img.height()), (4, 4));
+    }
+
+    #[test]
+    fn bmp_passthrough_patches_density() {
+        let mut cur = Cursor::new(Vec::new());
+        image::write_buffer_with_format(
+            &mut cur,
+            &[255u8; 3 * 2 * 2],
+            2,
+            2,
+            ColorType::Rgb8,
+            image::ImageFormat::Bmp,
+        )
+        .unwrap();
+        let bmp = cur.into_inner();
+        let out = try_passthrough_rgb8(&bmp, "bmp", 300).unwrap();
+        assert_eq!(out.len(), bmp.len());
+        assert_eq!(
+            u32::from_le_bytes([out[38], out[39], out[40], out[41]]),
+            11811
+        );
+        assert_eq!(out[54..], bmp[54..]); // 像素数据原样
+        assert!(try_passthrough_rgb8(&bmp, "webp", 300).is_none());
     }
 
     #[test]

@@ -3,9 +3,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fast_image_resize::images::Image as FirImage;
@@ -23,7 +23,6 @@ const MAX_INPUT_SIDE: u32 = 30000; // 单张输入图片最大边长，防止异
 const MAX_INPUT_ALLOC: u64 = 1024 * 1024 * 1024; // 单张图片解码最大分配 1 GiB
 // JPEG / 有损 WebP 质量由 JobConfig.jpeg_quality 传入（界面默认 90，可在设置中调整）
 const REPAINT_THROTTLE_MS: u64 = 33;
-
 
 mod color;
 mod encode;
@@ -149,8 +148,7 @@ pub fn scan_images(dir: &Path) -> Vec<PathBuf> {
     files.sort_by(|a, b| {
         let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        natural_cmp(an, bn)
-            .then_with(|| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()))
+        natural_cmp(an, bn).then_with(|| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()))
     });
     files
 }
@@ -168,17 +166,19 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// 仅在容量不足时尝试扩容；分配失败返回 Err 而不是直接 abort
 fn ensure_len(buf: &mut Vec<u8>, need: usize, what: &str) -> Result<(), String> {
     if buf.len() < need {
-        buf.try_reserve(need - buf.len())
-            .map_err(|_| format!("内存不足，无法分配{what}（需要 {:.1} MB）", need as f64 / 1_048_576.0))?;
+        buf.try_reserve(need - buf.len()).map_err(|_| {
+            format!(
+                "内存不足，无法分配{what}（需要 {:.1} MB）",
+                need as f64 / 1_048_576.0
+            )
+        })?;
         buf.resize(need, 0);
     }
     Ok(())
 }
 
 fn sort_files_lpt(files: &mut [PathBuf]) {
-    files.sort_by_cached_key(|p| {
-        std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-    });
+    files.sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
 }
 
 /// 后台全核并行批处理（16位线性光 Lanczos3 AVX2 + 可调 JPEG 质量）
@@ -251,7 +251,10 @@ pub fn spawn_batch_job(
                     Err(payload) => {
                         // 丢弃可能处于半更新状态的线程缓冲
                         SCRATCH.with(|cell| cell.borrow_mut().release());
-                        Err(format!("内部错误（已隔离，不影响其他图片）: {}", panic_payload_message(&*payload)))
+                        Err(format!(
+                            "内部错误（已隔离，不影响其他图片）: {}",
+                            panic_payload_message(&*payload)
+                        ))
                     }
                 };
 
@@ -339,7 +342,9 @@ fn process_single_image(
     limits.max_image_height = Some(MAX_INPUT_SIDE);
     limits.max_alloc = Some(MAX_INPUT_ALLOC);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|e| format!("创建解码器失败: {e}"))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("创建解码器失败: {e}"))?;
     // 提取原图 ICC 与 EXIF ColorSpace（无 ICC 时用于判断 Adobe RGB）及 EXIF 方向
     let exif_color_space = decoder
         .exif_metadata()
@@ -352,6 +357,7 @@ fn process_single_image(
     if let Some(o) = orientation {
         decoded.apply_orientation(o);
     }
+    let has_alpha = decoded.color().has_alpha();
 
     let (orig_w, orig_h, mut owned_rgb) = flatten_to_white_rgb(decoded);
     if orig_w == 0 || orig_h == 0 {
@@ -391,6 +397,7 @@ fn process_single_image(
         default_dir.ok_or("缺少默认输出目录")?
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum OutTarget {
         Src,
         Dst,
@@ -402,14 +409,32 @@ fn process_single_image(
             let max_edge = orig_w.max(orig_h);
             if max_edge == config.target_long {
                 validate_output_dims(orig_w, orig_h)?;
-                (OutTarget::Src, orig_w, orig_h, format!("直通 {orig_w}×{orig_h}"))
+                (
+                    OutTarget::Src,
+                    orig_w,
+                    orig_h,
+                    format!("直通 {orig_w}×{orig_h}"),
+                )
             } else {
                 let ratio = config.target_long as f64 / max_edge as f64;
                 let new_w = ((orig_w as f64 * ratio).round() as u32).max(1);
                 let new_h = ((orig_h as f64 * ratio).round() as u32).max(1);
                 validate_output_dims(new_w, new_h)?;
-                resize_best_lanczos3(&mut owned_rgb, orig_w, orig_h, new_w, new_h, prefer_linear, scratch)?;
-                (OutTarget::Dst, new_w, new_h, format!("自适应 {new_w}×{new_h}"))
+                resize_best_lanczos3(
+                    &mut owned_rgb,
+                    orig_w,
+                    orig_h,
+                    new_w,
+                    new_h,
+                    prefer_linear,
+                    scratch,
+                )?;
+                (
+                    OutTarget::Dst,
+                    new_w,
+                    new_h,
+                    format!("自适应 {new_w}×{new_h}"),
+                )
             }
         }
         Some(short_val) => {
@@ -440,7 +465,15 @@ fn process_single_image(
                 let new_w = ((orig_w as f64 * ratio).round() as u32).clamp(1, target_w);
                 let new_h = ((orig_h as f64 * ratio).round() as u32).clamp(1, target_h);
 
-                resize_best_lanczos3(&mut owned_rgb, orig_w, orig_h, new_w, new_h, prefer_linear, scratch)?;
+                resize_best_lanczos3(
+                    &mut owned_rgb,
+                    orig_w,
+                    orig_h,
+                    new_w,
+                    new_h,
+                    prefer_linear,
+                    scratch,
+                )?;
 
                 if new_w == target_w && new_h == target_h {
                     (
@@ -472,6 +505,39 @@ fn process_single_image(
         }
     };
 
+    let filename = img_path.file_name().ok_or("无法解析文件名")?;
+    let save_path = out_dir.join(filename);
+    let ext = img_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "jpg".to_string());
+
+    // 无损直通：尺寸已匹配，无需缩放/白边/旋转/色彩转换/透明合成时，不改像素数据，
+    // 只剥离 EXIF/文本元数据（保留 ICC）并改写 DPI 元数据；WebP 不支持写 DPI，仍走重编码。
+    let orientation_is_normal = matches!(
+        orientation,
+        None | Some(image::metadata::Orientation::NoTransforms)
+    );
+    if target_kind == OutTarget::Src
+        && !has_alpha
+        && exif_color_note.is_empty()
+        && orientation_is_normal
+        && matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp")
+        && let Some(rewritten) = try_passthrough_rgb8(&scratch.read_buf, &ext, config.dpi)
+    {
+        write_bytes_atomic(&save_path, &rewritten)?;
+        let icc_note = if icc_profile.is_some() {
+            "保留ICC"
+        } else {
+            "sRGB"
+        };
+        return Ok(format!(
+            "原图 {orig_w}×{orig_h} → 无损直通 {out_w}×{out_h} · {} DPI · {icc_note}·未重编码（已移除EXIF/文本元数据）",
+            config.dpi
+        ));
+    }
+
     let final_slice: &[u8] = match target_kind {
         OutTarget::Src => &owned_rgb,
         OutTarget::Dst => {
@@ -484,20 +550,25 @@ fn process_single_image(
         }
     };
 
-    let filename = img_path.file_name().ok_or("无法解析文件名")?;
-    let save_path = out_dir.join(filename);
-    let ext = img_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "jpg".to_string());
-
     let icc_present = icc_profile.is_some();
-    let icc_tag = match (icc_present, prefer_linear) {
-        (true, true) => "保留ICC·16位线性光",
-        (true, false) => "保留ICC·原色彩空间缩放",
-        (false, _) if !exif_color_note.is_empty() => exif_color_note,
-        (false, _) => "sRGB·16位线性光",
+    // 直通回退到重编码时不能标成“16 位线性光”，如实说明未缩放只重编码
+    let icc_tag = if target_kind == OutTarget::Src {
+        if has_alpha {
+            "直通重编码·透明白底合成"
+        } else if !exif_color_note.is_empty() {
+            exif_color_note
+        } else if icc_present {
+            "直通重编码·保留ICC·未缩放"
+        } else {
+            "直通重编码·未缩放"
+        }
+    } else {
+        match (icc_present, prefer_linear) {
+            (true, true) => "保留ICC·16位线性光",
+            (true, false) => "保留ICC·原色彩空间缩放",
+            (false, _) if !exif_color_note.is_empty() => exif_color_note,
+            (false, _) => "sRGB·16位线性光",
+        }
     };
     let warnings = save_with_dpi(
         &save_path,
@@ -566,7 +637,6 @@ fn composite_white_borders_only(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,16 +645,16 @@ mod tests {
     fn natural_sort_orders_numbers() {
         let mut v = vec!["IMG_10.jpg", "img_2.JPG", "IMG_1.jpg", "a10.png", "a2.png"];
         v.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(v, vec!["a2.png", "a10.png", "IMG_1.jpg", "img_2.JPG", "IMG_10.jpg"]);
+        assert_eq!(
+            v,
+            vec!["a2.png", "a10.png", "IMG_1.jpg", "img_2.JPG", "IMG_10.jpg"]
+        );
     }
 
     #[test]
     fn composite_white_borders_centers_source() {
         let mut canvas = vec![0u8; 6 * 4 * 3];
-        let src = vec![
-            10, 20, 30, 40, 50, 60,
-            70, 80, 90, 100, 110, 120,
-        ];
+        let src = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
         composite_white_borders_only(&mut canvas, 6, 4, &src, 2, 2);
         // 四个角必须为白色
         for (x, y) in [(0, 0), (5, 0), (0, 3), (5, 3)] {
@@ -592,7 +662,7 @@ mod tests {
             assert_eq!(&canvas[i..i + 3], &[255, 255, 255]);
         }
         // 2x2 原图居中到 (2,1)
-        let center = (1 * 6 + 2) * 3;
+        let center = (6 + 2) * 3;
         assert_eq!(&canvas[center..center + 3], &[10, 20, 30]);
         let last = (2 * 6 + 3) * 3;
         assert_eq!(&canvas[last..last + 3], &[100, 110, 120]);
@@ -628,6 +698,46 @@ mod tests {
         assert!(saved.exists());
         let decoded = ImageReader::open(&saved).unwrap().decode().unwrap();
         assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn process_single_image_uses_lossless_passthrough_when_size_matches() {
+        let dir = std::env::temp_dir().join(format!("photoresizer_pass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let inp = dir.join("same.jpg");
+        let mut raw = Vec::new();
+        JpegEncoder::new_with_quality(&mut raw, 85)
+            .encode(&[120u8; 3 * 8 * 8], 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        fs::write(&inp, &raw).unwrap();
+
+        let cfg = JobConfig {
+            input_dir: dir.clone(),
+            files: vec![inp.clone()],
+            target_long: 8,
+            target_short: Some(8),
+            dpi: 300,
+            split_orientation: false,
+            jpeg_quality: 90,
+        };
+        let mut scratch = ThreadScratch::new();
+        let detail =
+            process_single_image(&inp, &cfg, None, None, Some(&out), &mut scratch).unwrap();
+        assert!(detail.contains("无损直通"), "detail={detail}");
+        assert!(
+            !detail.contains("16位线性光"),
+            "直通不应标成16位线性光: {detail}"
+        );
+        let saved = out.join("same.jpg");
+        let saved_bytes = fs::read(&saved).unwrap();
+        // 应改写 JFIF 密度到 300 DPI，且可正常解码为 8x8
+        assert_eq!(saved_bytes[0..4], [0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(u16::from_be_bytes([saved_bytes[14], saved_bytes[15]]), 300);
+        let decoded = ImageReader::open(&saved).unwrap().decode().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 8));
         let _ = fs::remove_dir_all(dir);
     }
 
