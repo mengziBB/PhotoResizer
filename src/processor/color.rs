@@ -130,6 +130,7 @@ pub(super) fn resize_linear_u16_lanczos3(
 }
 
 /// 从 EXIF 原始字节中读取 ColorSpace (0xA001)：1=sRGB，2=Adobe RGB，65535=未校准
+/// 按 EXIF 规范优先从 IFD0 的 ExifIFDPointer (0x8769) 跳入 ExifIFD 读取；若无子表则兼容回退扫描 IFD0。
 pub(super) fn parse_exif_colorspace(exif: &[u8]) -> Option<u16> {
     let tiff = if exif.starts_with(b"Exif\0\0") { &exif[6..] } else { exif };
     let le = match tiff.get(0..2)? {
@@ -138,30 +139,63 @@ pub(super) fn parse_exif_colorspace(exif: &[u8]) -> Option<u16> {
         _ => return None,
     };
     let rd16 = |off: usize| -> Option<u16> {
-        let s = tiff.get(off..off + 2)?;
+        let end = off.checked_add(2)?;
+        let s = tiff.get(off..end)?;
         Some(if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
     };
     let rd32 = |off: usize| -> Option<u32> {
-        let s = tiff.get(off..off + 4)?;
+        let end = off.checked_add(4)?;
+        let s = tiff.get(off..end)?;
         Some(if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) })
     };
+    let find_colorspace_in_ifd = |ifd_off: usize| -> Option<u16> {
+        let count = rd16(ifd_off)? as usize;
+        for i in 0..count {
+            let entry = ifd_off.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+            if rd16(entry)? == 0xA001 {
+                let ty = rd16(entry + 2)?;
+                let n = rd32(entry + 4)?;
+                if ty == 3 && n >= 1 {
+                    return rd16(entry + 8);
+                }
+                return None;
+            }
+        }
+        None
+    };
+
     if rd16(2)? != 42 {
         return None;
     }
     let ifd0 = rd32(4)? as usize;
-    let count = rd16(ifd0)? as usize;
-    for i in 0..count {
-        let entry = ifd0 + 2 + i * 12;
-        if rd16(entry)? == 0xA001 {
+    let count0 = rd16(ifd0)? as usize;
+    let mut exif_ifd_ptr: Option<usize> = None;
+    let mut direct_cs: Option<u16> = None;
+
+    for i in 0..count0 {
+        let entry = ifd0.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let tag = rd16(entry)?;
+        if tag == 0x8769 {
+            let ty = rd16(entry + 2)?;
+            let n = rd32(entry + 4)?;
+            if ty == 4 && n >= 1 {
+                exif_ifd_ptr = Some(rd32(entry + 8)? as usize);
+            }
+        } else if tag == 0xA001 && direct_cs.is_none() {
             let ty = rd16(entry + 2)?;
             let n = rd32(entry + 4)?;
             if ty == 3 && n >= 1 {
-                return rd16(entry + 8);
+                direct_cs = rd16(entry + 8);
             }
-            return None;
         }
     }
-    None
+
+    if let Some(sub_off) = exif_ifd_ptr
+        && let Some(cs) = find_colorspace_in_ifd(sub_off)
+    {
+        return Some(cs);
+    }
+    direct_cs
 }
 
 /// Adobe RGB (1998) 解码查找表：u8 -> 线性光 0.0..1.0（gamma = 563/256）
@@ -244,12 +278,13 @@ pub(super) fn trc_is_srgb(tag: &[u8]) -> Option<bool> {
             while i < count {
                 let v = read_be_u16(data, i * 2)? as f64 / 65535.0;
                 let s = i as f64 / (count - 1) as f64;
-                let expected = if s <= 0.003_130_8 {
-                    s * 12.92
+                // ICC TRC curv 表映射方向为：编码值(sRGB) -> 线性光(PCS)
+                let expected = if s <= 0.04045 {
+                    s / 12.92
                 } else {
-                    1.055 * s.powf(1.0 / 2.4) - 0.055
+                    ((s + 0.055) / 1.055).powf(2.4)
                 };
-                if (v - expected).abs() > 0.01 {
+                if (v - expected).abs() > 0.002 {
                     return Some(false);
                 }
                 i += step;
@@ -366,6 +401,73 @@ mod tests {
         exif.extend_from_slice(&[0, 0]);
         assert_eq!(parse_exif_colorspace(&exif), Some(2));
         assert_eq!(parse_exif_colorspace(b"bad"), None);
+    }
+
+    #[test]
+    fn parse_exif_colorspace_in_exif_ifd_le_and_be() {
+        // 小端：IFD0 -> 0x8769 ExifIFDPointer -> ExifIFD -> 0xA001 ColorSpace=2 (Adobe RGB)
+        let mut le = Vec::from(*b"Exif\0\0II");
+        le.extend_from_slice(&42u16.to_le_bytes());
+        le.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8 (1 entry + next=0 -> 18 bytes, ExifIFD at 26)
+        le.extend_from_slice(&1u16.to_le_bytes());
+        le.extend_from_slice(&0x8769u16.to_le_bytes());
+        le.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        le.extend_from_slice(&1u32.to_le_bytes());
+        le.extend_from_slice(&26u32.to_le_bytes());
+        le.extend_from_slice(&0u32.to_le_bytes());
+        // ExifIFD at 26
+        le.extend_from_slice(&1u16.to_le_bytes());
+        le.extend_from_slice(&0xA001u16.to_le_bytes());
+        le.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        le.extend_from_slice(&1u32.to_le_bytes());
+        le.extend_from_slice(&2u16.to_le_bytes());
+        le.extend_from_slice(&0u16.to_le_bytes());
+        le.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_exif_colorspace(&le), Some(2));
+
+        // 大端：IFD0 -> 0x8769 ExifIFDPointer -> ExifIFD -> 0xA001 ColorSpace=65535
+        let mut be = Vec::from(*b"Exif\0\0MM");
+        be.extend_from_slice(&42u16.to_be_bytes());
+        be.extend_from_slice(&8u32.to_be_bytes());
+        be.extend_from_slice(&1u16.to_be_bytes());
+        be.extend_from_slice(&0x8769u16.to_be_bytes());
+        be.extend_from_slice(&4u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&26u32.to_be_bytes());
+        be.extend_from_slice(&0u32.to_be_bytes());
+        be.extend_from_slice(&1u16.to_be_bytes());
+        be.extend_from_slice(&0xA001u16.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&65535u16.to_be_bytes());
+        be.extend_from_slice(&0u16.to_be_bytes());
+        be.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(parse_exif_colorspace(&be), Some(65535));
+    }
+
+    #[test]
+    fn icc_srgb_curv_table_detected_correctly() {
+        let mut srgb_curv = Vec::from(*b"curv\0\0\0\0");
+        srgb_curv.extend_from_slice(&1024u32.to_be_bytes());
+        for i in 0..1024 {
+            let s = i as f64 / 1023.0;
+            let lin = if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
+            srgb_curv.extend_from_slice(&((lin * 65535.0).round() as u16).to_be_bytes());
+        }
+        assert_eq!(trc_is_srgb(&srgb_curv), Some(true));
+        assert!(icc_uses_srgb_trc(&fake_icc(&srgb_curv)));
+
+        // 纯 gamma 2.2 的 curv 查找表在暗部与 sRGB 明显不同，应判为 false
+        let mut g22_curv = Vec::from(*b"curv\0\0\0\0");
+        g22_curv.extend_from_slice(&1024u32.to_be_bytes());
+        for i in 0..1024 {
+            let s = i as f64 / 1023.0;
+            let lin = s.powf(2.2);
+            g22_curv.extend_from_slice(&((lin * 65535.0).round() as u16).to_be_bytes());
+        }
+        assert_eq!(trc_is_srgb(&g22_curv), Some(false));
+        assert!(!icc_uses_srgb_trc(&fake_icc(&g22_curv)));
     }
 
     #[test]

@@ -453,11 +453,15 @@ impl PhotoResizerApp {
         line.starts_with('✗') || line.starts_with('⚠')
     }
 
-    /// 日志最多保留 200 条；超出时优先删除最旧的普通记录，失败/告警记录永久保留
+    /// 日志最多保留 200 条（普通记录）；超出时优先淘汰最旧的普通记录，并设 1000 条硬上限防止 UI 卡顿
     fn trim_logs(&mut self) {
-        while self.logs.len() > 200 {
+        const SOFT_CAP: usize = 200;
+        const HARD_CAP: usize = 1000;
+        while self.logs.len() > SOFT_CAP {
             if let Some(pos) = self.logs.iter().position(|l| !Self::is_keep_log_line(l)) {
                 self.logs.remove(pos);
+            } else if self.logs.len() > HARD_CAP {
+                self.logs.remove(0);
             } else {
                 break;
             }
@@ -570,6 +574,9 @@ impl PhotoResizerApp {
                 });
             });
 
+        if !do_confirm && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            do_cancel = true;
+        }
         if do_confirm {
             self.commit_save_preset(pending);
         } else if do_cancel {
@@ -643,7 +650,8 @@ impl eframe::App for PhotoResizerApp {
                             Vec2::new(cell_w, row_h),
                             Layout::top_down(Align::Center),
                             |ui| {
-                                let r = capsule_button(ui, "刷新", 140.0, row_h, false, !self.is_running);
+                                let refresh_w = 140.0_f32.min((cell_w - 8.0).max(96.0));
+                                let r = capsule_button(ui, "刷新", refresh_w, row_h, false, !self.is_running);
                                 if widget_activated(ui, &r) {
                                     self.refresh_scan();
                                 }
@@ -653,7 +661,8 @@ impl eframe::App for PhotoResizerApp {
                             Vec2::new(cell_w, row_h),
                             Layout::right_to_left(Align::Center),
                             |ui| {
-                                let r = capsule_button(ui, "选择文件夹", 180.0, row_h, true, !self.is_running);
+                                let pick_w = 180.0_f32.min((cell_w - 4.0).max(120.0));
+                                let r = capsule_button(ui, "选择文件夹", pick_w, row_h, true, !self.is_running);
                                 if widget_activated(ui, &r) {
                                     self.pick_folder();
                                 }
