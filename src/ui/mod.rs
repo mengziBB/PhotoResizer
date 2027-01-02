@@ -86,6 +86,7 @@ pub struct PhotoResizerApp {
 
     is_running: bool,
     cancel_flag: Arc<AtomicBool>,
+    cancel_started: Option<Instant>,
     close_when_idle: bool,
     rx: Option<Receiver<WorkerEvent>>,
     done_count: usize,
@@ -132,6 +133,7 @@ impl PhotoResizerApp {
             confirm_save: None,
             is_running: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_started: None,
             close_when_idle: false,
             rx: None,
             done_count: 0,
@@ -363,7 +365,9 @@ impl PhotoResizerApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.is_running = true;
-        self.cancel_flag.store(false, Ordering::Relaxed);
+        // 每次任务使用独立的取消标志：即使上一次任务被超时放弃，也不会被新任务重新置为未取消
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_started = None;
         self.close_when_idle = false;
         self.done_count = 0;
         self.ok_count = 0;
@@ -406,67 +410,85 @@ impl PhotoResizerApp {
 
     fn drain_events(&mut self) {
         let mut finished = false;
+        let mut disconnected = false;
         if let Some(rx) = &self.rx {
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    WorkerEvent::ItemDone {
-                        ok,
-                        filename,
-                        detail,
-                    } => {
-                        self.done_count += 1;
-                        if ok {
-                            self.ok_count += 1;
-                            self.logs.push(format!("✓ {filename} · {detail}"));
-                        } else {
-                            self.err_count += 1;
-                            self.logs.push(format!("✗ {filename} · {detail}"));
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => match evt {
+                        WorkerEvent::ItemDone {
+                            ok,
+                            filename,
+                            detail,
+                        } => {
+                            self.done_count += 1;
+                            if ok {
+                                self.ok_count += 1;
+                                self.logs.push(format!("✓ {filename} · {detail}"));
+                            } else {
+                                self.err_count += 1;
+                                self.logs.push(format!("✗ {filename} · {detail}"));
+                            }
                         }
-                    }
-                    WorkerEvent::Finished {
-                        success,
-                        failed,
-                        cancelled,
-                        elapsed_ms,
-                        output_hint,
-                    } => {
-                        finished = true;
-                        let secs = elapsed_ms as f64 / 1000.0;
-                        let fps = if secs > 0.001 {
-                            (success + failed + cancelled) as f64 / secs
-                        } else {
-                            (success + failed + cancelled) as f64
-                        };
-                        if cancelled > 0 {
-                            self.status_banner = format!(
-                                "已停止！成功 {success} · 失败 {failed} · 跳过 {cancelled} · {:.2}s",
-                                secs
-                            );
-                            self.logs.push(format!(
-                                "■ 任务已取消：成功 {success} 张 · 失败 {failed} 张 · 跳过 {cancelled} 张 · 耗时 {:.2}s",
-                                secs
-                            ));
-                        } else {
-                            self.status_banner = format!(
-                                "完成！成功 {success} · 失败 {failed} · {:.2}s ({:.1} 张/秒)",
-                                secs, fps
-                            );
-                            self.logs.push(format!(
-                                "✦ 全部完成！成功 {success} 张 · 失败 {failed} 张 · 耗时 {:.2}s · 输出至「{}」",
-                                secs, output_hint
-                            ));
+                        WorkerEvent::Finished {
+                            success,
+                            failed,
+                            cancelled,
+                            elapsed_ms,
+                            output_hint,
+                        } => {
+                            finished = true;
+                            let secs = elapsed_ms as f64 / 1000.0;
+                            let fps = if secs > 0.001 {
+                                (success + failed + cancelled) as f64 / secs
+                            } else {
+                                (success + failed + cancelled) as f64
+                            };
+                            if cancelled > 0 {
+                                self.status_banner = format!(
+                                    "已停止！成功 {success} · 失败 {failed} · 跳过 {cancelled} · {:.2}s",
+                                    secs
+                                );
+                                self.logs.push(format!(
+                                    "■ 任务已取消：成功 {success} 张 · 失败 {failed} 张 · 跳过 {cancelled} 张 · 耗时 {:.2}s",
+                                    secs
+                                ));
+                            } else {
+                                self.status_banner = format!(
+                                    "完成！成功 {success} · 失败 {failed} · {:.2}s ({:.1} 张/秒)",
+                                    secs, fps
+                                );
+                                self.logs.push(format!(
+                                    "✦ 全部完成！成功 {success} 张 · 失败 {failed} 张 · 耗时 {:.2}s · 输出至「{}」",
+                                    secs, output_hint
+                                ));
+                            }
                         }
-                    }
-                    WorkerEvent::FatalError(msg) => {
-                        finished = true;
-                        self.status_banner = "任务中止".to_string();
-                        self.logs.push(format!("✗ 错误：{msg}"));
+                        WorkerEvent::FatalError(msg) => {
+                            finished = true;
+                            self.status_banner = "任务中止".to_string();
+                            self.logs.push(format!("✗ 错误：{msg}"));
+                        }
+                    },
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // 发送端被丢弃说明后台线程已结束却没有发送 Finished（例如意外中止）
+                        if !finished {
+                            disconnected = true;
+                        }
+                        break;
                     }
                 }
             }
         }
+        if disconnected {
+            finished = true;
+            self.status_banner = "后台线程意外中断".to_string();
+            self.logs
+                .push("✗ 后台处理线程意外中断，已自动解除“处理中”锁定".to_string());
+        }
         if finished {
             self.is_running = false;
+            self.cancel_started = None;
             self.rx = None;
             self.files = scan_images(&self.current_dir);
         }
@@ -615,17 +637,40 @@ impl eframe::App for PhotoResizerApp {
         self.drain_events();
         self.handle_dropped_files(&ctx);
 
-        // 关闭窗口时若任务仍在运行：先请求取消并拦截关闭，等当前写入安全完成后自动退出
+        // 取消超时保护：正常情况下顺序调度会在当前图片完成后立即停止；
+        // 若某张图片卡在底层解码/缩放超过 10 秒无法响应取消，强制结束等待，保证停止/关闭一定可用。
+        if self.is_running
+            && self.cancel_flag.load(Ordering::Relaxed)
+            && let Some(t) = self.cancel_started
+            && t.elapsed() >= std::time::Duration::from_secs(10)
+        {
+            self.is_running = false;
+            self.cancel_started = None;
+            self.rx = None;
+            self.status_banner = "已强制停止".to_string();
+            self.logs.push(
+                "■ 已强制停止：后台任务 10 秒内未响应取消，已停止等待（最多只会完成当前这一张图片）"
+                    .to_string(),
+            );
+            self.trim_logs();
+        }
+
+        // 关闭窗口时若任务仍在运行：第一次点击先请求取消并拦截关闭，等当前写入安全完成后自动退出；
+        // 若用户再次点击关闭（close_when_idle 已置位），不再拦截，直接允许窗口退出。
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.is_running {
+            if self.is_running && !self.close_when_idle {
                 self.cancel_flag.store(true, Ordering::Relaxed);
+                self.cancel_started.get_or_insert_with(Instant::now);
                 self.close_when_idle = true;
-                self.status_banner = "正在停止并安全收尾…".to_string();
+                self.status_banner = "正在停止并安全收尾…（再次点击关闭可强制退出）".to_string();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.request_repaint();
             }
         } else if self.close_when_idle && !self.is_running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.is_running && self.cancel_started.is_some() {
+            // 取消等待期间持续重绘，确保超时保护能够触发
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
         let full_rect = ui.max_rect();
@@ -887,6 +932,7 @@ impl eframe::App for PhotoResizerApp {
                                     capsule_button(ui, "■ 停止处理", open_w, 48.0, false, true);
                                 if widget_activated(ui, &stop_resp) {
                                     self.cancel_flag.store(true, Ordering::Relaxed);
+                                    self.cancel_started.get_or_insert_with(Instant::now);
                                     self.status_banner = "正在停止并安全收尾…".to_string();
                                     ctx.request_repaint();
                                 }

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +12,6 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use image::codecs::jpeg::{JpegEncoder, PixelDensity};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader};
-use rayon::prelude::*;
 
 use crate::model::{JobConfig, WorkerEvent, validate_output_dims};
 
@@ -62,10 +60,6 @@ impl ThreadScratch {
         self.canvas_buf = Vec::new();
         self.enc_buf = Vec::new();
     }
-}
-
-thread_local! {
-    static SCRATCH: RefCell<ThreadScratch> = RefCell::new(ThreadScratch::new());
 }
 
 static LAST_REPAINT_MS: AtomicU64 = AtomicU64::new(0);
@@ -181,8 +175,9 @@ fn sort_files_lpt(files: &mut [PathBuf]) {
     files.sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).map(|m| m.len()).unwrap_or(0)));
 }
 
-/// 后台全核并行批处理（16位线性光 Lanczos3 AVX2 + 可调 JPEG 质量）
-/// `cancel` 置为 true 后，尚未开始处理的图片会被跳过，正在写入的图片会安全写完
+/// 后台批处理：外层顺序调度每张图片，让 fast_image_resize 内部 Rayon 线程池用满所有核心。
+/// 避免外层 Rayon par_iter 与缩放库内部 Rayon par_iter 嵌套并行导致的线程饥饿/死锁。
+/// `cancel` 置为 true 后，尚未开始处理的图片会被跳过，正在写入的图片会安全写完。
 pub fn spawn_batch_job(
     mut config: JobConfig,
     tx: Sender<WorkerEvent>,
@@ -190,120 +185,136 @@ pub fn spawn_batch_job(
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        // 预先初始化 sRGB 线性查找表，避免线程启动竞争
-        let _ = srgb_to_linear_lut();
-        let _ = linear_to_srgb_lut();
-
-        let started = Instant::now();
-        LAST_REPAINT_MS.store(0, Ordering::Relaxed);
-
-        let (landscape_dir, portrait_dir, default_dir) = if config.split_orientation {
-            let l = config.input_dir.join("横构图_已处理");
-            let p = config.input_dir.join("竖构图_已处理");
-            if let Err(e) = fs::create_dir_all(&l).and_then(|_| fs::create_dir_all(&p)) {
-                let _ = tx.send(WorkerEvent::FatalError(format!("无法创建输出文件夹: {e}")));
-                ctx.request_repaint();
-                return;
-            }
-            (Some(l), Some(p), None)
-        } else {
-            let d = config.input_dir.join("已处理");
-            if let Err(e) = fs::create_dir_all(&d) {
-                let _ = tx.send(WorkerEvent::FatalError(format!("无法创建输出文件夹: {e}")));
-                ctx.request_repaint();
-                return;
-            }
-            (None, None, Some(d))
-        };
-
-        sort_files_lpt(&mut config.files);
-
-        // 结果状态：1 = 成功，0 = 失败，2 = 已取消跳过
-        let results: Vec<u8> = config
-            .files
-            .par_iter()
-            .map(|path| {
-                if cancel.load(Ordering::Relaxed) {
-                    return 2;
-                }
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-
-                // 单张图片隔离：即使解码器或某处意外 panic，也只记录该图片失败
-                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    SCRATCH.with(|cell| {
-                        let mut scratch = cell.borrow_mut();
-                        process_single_image(
-                            path,
-                            &config,
-                            landscape_dir.as_deref(),
-                            portrait_dir.as_deref(),
-                            default_dir.as_deref(),
-                            &mut scratch,
-                        )
-                    })
-                }));
-                let process_res = match caught {
-                    Ok(r) => r,
-                    Err(payload) => {
-                        // 丢弃可能处于半更新状态的线程缓冲
-                        SCRATCH.with(|cell| cell.borrow_mut().release());
-                        Err(format!(
-                            "内部错误（已隔离，不影响其他图片）: {}",
-                            panic_payload_message(&*payload)
-                        ))
-                    }
-                };
-
-                match process_res {
-                    Ok(detail) => {
-                        let _ = tx.send(WorkerEvent::ItemDone {
-                            ok: true,
-                            filename,
-                            detail,
-                        });
-                        throttled_repaint(&ctx);
-                        1
-                    }
-                    Err(err) => {
-                        let _ = tx.send(WorkerEvent::ItemDone {
-                            ok: false,
-                            filename,
-                            detail: err,
-                        });
-                        throttled_repaint(&ctx);
-                        0
-                    }
-                }
-            })
-            .collect();
-
-        // 批次结束：释放线程池内所有线程的大缓冲，避免常驻内存
-        rayon::broadcast(|_| {
-            SCRATCH.with(|cell| cell.borrow_mut().release());
-        });
-
-        let success = results.iter().filter(|&&v| v == 1).count();
-        let failed = results.iter().filter(|&&v| v == 0).count();
-        let cancelled = results.iter().filter(|&&v| v == 2).count();
-        let output_hint = if config.split_orientation {
-            "横构图_已处理 / 竖构图_已处理".to_string()
-        } else {
-            "已处理".to_string()
-        };
-
-        let _ = tx.send(WorkerEvent::Finished {
-            success,
-            failed,
-            cancelled,
-            elapsed_ms: started.elapsed().as_millis(),
-            output_hint,
-        });
-        ctx.request_repaint();
+        // 顶层兜底：即使任务线程本身意外 panic，也必须通知 UI，绝不让界面永远停在“处理中”
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_batch_job(&mut config, &tx, &ctx, &cancel);
+        }));
+        if let Err(payload) = result {
+            let _ = tx.send(WorkerEvent::FatalError(format!(
+                "处理线程异常中止: {}",
+                panic_payload_message(&*payload)
+            )));
+            ctx.request_repaint();
+        }
     });
+}
+
+fn run_batch_job(
+    config: &mut JobConfig,
+    tx: &Sender<WorkerEvent>,
+    ctx: &eframe::egui::Context,
+    cancel: &AtomicBool,
+) {
+    // 预先初始化 sRGB 线性查找表，避免线程启动竞争
+    let _ = srgb_to_linear_lut();
+    let _ = linear_to_srgb_lut();
+
+    let started = Instant::now();
+    LAST_REPAINT_MS.store(0, Ordering::Relaxed);
+
+    let (landscape_dir, portrait_dir, default_dir) = if config.split_orientation {
+        let l = config.input_dir.join("横构图_已处理");
+        let p = config.input_dir.join("竖构图_已处理");
+        let created = fs::create_dir_all(&l).and_then(|_| fs::create_dir_all(&p));
+        if let Err(e) = created {
+            let _ = tx.send(WorkerEvent::FatalError(format!("无法创建输出文件夹: {e}")));
+            ctx.request_repaint();
+            return;
+        }
+        (Some(l), Some(p), None)
+    } else {
+        let d = config.input_dir.join("已处理");
+        if let Err(e) = fs::create_dir_all(&d) {
+            let _ = tx.send(WorkerEvent::FatalError(format!("无法创建输出文件夹: {e}")));
+            ctx.request_repaint();
+            return;
+        }
+        (None, None, Some(d))
+    };
+
+    sort_files_lpt(&mut config.files);
+
+    // 顺序调度，单线程独占一份缓冲；无 thread_local/RefCell，编译期杜绝重入借用
+    let mut scratch = ThreadScratch::new();
+
+    // 结果状态：1 = 成功，0 = 失败，2 = 已取消跳过
+    let mut results: Vec<u8> = Vec::with_capacity(config.files.len());
+    for path in &config.files {
+        if cancel.load(Ordering::Relaxed) {
+            results.push(2);
+            continue;
+        }
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        // 单张图片隔离：即使解码器或某处意外 panic，也只记录该图片失败
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_single_image(
+                path,
+                config,
+                landscape_dir.as_deref(),
+                portrait_dir.as_deref(),
+                default_dir.as_deref(),
+                &mut scratch,
+            )
+        }));
+        let process_res = match caught {
+            Ok(r) => r,
+            Err(payload) => {
+                // 丢弃可能处于半更新状态的缓冲；顺序独占 &mut，不存在二次借用 panic
+                scratch.release();
+                Err(format!(
+                    "内部错误（已隔离，不影响其他图片）: {}",
+                    panic_payload_message(&*payload)
+                ))
+            }
+        };
+
+        match process_res {
+            Ok(detail) => {
+                let _ = tx.send(WorkerEvent::ItemDone {
+                    ok: true,
+                    filename,
+                    detail,
+                });
+                throttled_repaint(ctx);
+                results.push(1);
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerEvent::ItemDone {
+                    ok: false,
+                    filename,
+                    detail: err,
+                });
+                throttled_repaint(ctx);
+                results.push(0);
+            }
+        }
+    }
+
+    // 批次结束：释放缓冲
+    scratch.release();
+
+    let success = results.iter().filter(|&&v| v == 1).count();
+    let failed = results.iter().filter(|&&v| v == 0).count();
+    let cancelled = results.iter().filter(|&&v| v == 2).count();
+    let output_hint = if config.split_orientation {
+        "横构图_已处理 / 竖构图_已处理".to_string()
+    } else {
+        "已处理".to_string()
+    };
+
+    let _ = tx.send(WorkerEvent::Finished {
+        success,
+        failed,
+        cancelled,
+        elapsed_ms: started.elapsed().as_millis(),
+        output_hint,
+    });
+    ctx.request_repaint();
 }
 
 fn process_single_image(
@@ -738,6 +749,104 @@ mod tests {
         assert_eq!(u16::from_be_bytes([saved_bytes[14], saved_bytes[15]]), 300);
         let decoded = ImageReader::open(&saved).unwrap().decode().unwrap();
         assert_eq!((decoded.width(), decoded.height()), (8, 8));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_small_jpegs(dir: &Path, count: usize) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for i in 0..count {
+            let mut raw = Vec::new();
+            let rgb = vec![(i * 30) as u8; 3 * 32 * 24];
+            JpegEncoder::new_with_quality(&mut raw, 90)
+                .encode(&rgb, 32, 24, ExtendedColorType::Rgb8)
+                .unwrap();
+            let p = dir.join(format!("img_{i}.jpg"));
+            fs::write(&p, &raw).unwrap();
+            paths.push(p);
+        }
+        paths
+    }
+
+    fn wait_batch_finished(
+        rx: &std::sync::mpsc::Receiver<WorkerEvent>,
+        timeout: std::time::Duration,
+    ) -> (usize, usize, usize, usize) {
+        let deadline = Instant::now() + timeout;
+        let mut done = 0usize;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(WorkerEvent::ItemDone { ok, .. }) => {
+                    if ok {
+                        done += 1;
+                    }
+                }
+                Ok(WorkerEvent::Finished {
+                    success,
+                    failed,
+                    cancelled,
+                    ..
+                }) => return (done, success, failed, cancelled),
+                Ok(WorkerEvent::FatalError(e)) => panic!("批次异常: {e}"),
+                Err(e) => panic!("等待批次结束超时/通道异常: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn batch_job_completes_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!("photoresizer_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = write_small_jpegs(&dir, 6);
+        let cfg = JobConfig {
+            input_dir: dir.clone(),
+            files,
+            target_long: 16,
+            target_short: Some(16),
+            dpi: 300,
+            split_orientation: false,
+            jpeg_quality: 90,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_batch_job(
+            cfg,
+            tx,
+            eframe::egui::Context::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (done, success, failed, cancelled) =
+            wait_batch_finished(&rx, std::time::Duration::from_secs(30));
+        assert_eq!((done, success, failed, cancelled), (6, 6, 0, 0));
+        assert_eq!(fs::read_dir(dir.join("已处理")).unwrap().count(), 6);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_job_honors_cancel_before_start() {
+        let dir = std::env::temp_dir().join(format!("photoresizer_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = write_small_jpegs(&dir, 4);
+        let cfg = JobConfig {
+            input_dir: dir.clone(),
+            files,
+            target_long: 16,
+            target_short: Some(16),
+            dpi: 300,
+            split_orientation: false,
+            jpeg_quality: 90,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_batch_job(
+            cfg,
+            tx,
+            eframe::egui::Context::default(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (done, success, failed, cancelled) =
+            wait_batch_finished(&rx, std::time::Duration::from_secs(10));
+        assert_eq!((done, success, failed, cancelled), (0, 0, 0, 4));
         let _ = fs::remove_dir_all(dir);
     }
 

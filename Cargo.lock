@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "photo_resizer"
-version = "4.5.0"
+version = "4.5.1"
 dependencies = [
  "eframe",
  "fast_image_resize",
