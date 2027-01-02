@@ -18,6 +18,9 @@ use crate::model::{
     settings_config_path, validate_output_dims,
 };
 use crate::processor::{scan_images, spawn_batch_job};
+use crate::update::{
+    CURRENT_VERSION, UpdateEvent, UpdateInfo, launch_updater, spawn_check, spawn_download,
+};
 
 // 青春毛玻璃胶囊调色盘 (Youth Glass Capsule Palette)
 const C_INK: Color32 = Color32::from_rgb(30, 41, 68);
@@ -59,6 +62,17 @@ const JPEG_QUALITY_OPTIONS: &[(u8, &str, &str)] = &[
 ];
 
 #[derive(Debug, Clone)]
+enum UpdateNotice {
+    Idle,
+    Checking,
+    Downloading {
+        tag: String,
+        downloaded: u64,
+        total: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
 struct PendingSaveConfirm {
     preset_id: PresetId,
     label: String,
@@ -97,6 +111,12 @@ pub struct PhotoResizerApp {
     status_banner: String,
     log_failures_only: bool,
     logs: Vec<String>,
+
+    update_rx: Option<Receiver<UpdateEvent>>,
+    update_notice: UpdateNotice,
+    manual_update_check: bool,
+    update_prompt: Option<UpdateInfo>,
+    update_toast: Option<(String, Instant)>,
 }
 
 impl PhotoResizerApp {
@@ -108,10 +128,13 @@ impl PhotoResizerApp {
         let default_preset = presets[0].clone();
         let files = scan_images(&initial_dir);
         let mut logs = vec![format!(
-            "✦ 就绪 · 检测到 {} 张图片 · Lanczos3 高画质缩放 · JPEG 质量 {}%",
+            "✦ 就绪 v{CURRENT_VERSION} · 检测到 {} 张图片 · Lanczos3 高画质缩放 · JPEG 质量 {}%",
             files.len(),
             settings.jpeg_quality,
         )];
+        // 启动时后台检查 GitHub 最新 Release（有更新才显示横幅，失败静默）
+        let (update_tx, update_rx) = mpsc::channel();
+        spawn_check(update_tx);
         if let Some(w) = settings_warning {
             logs.push(format!("⚠ {w}"));
         }
@@ -144,7 +167,232 @@ impl PhotoResizerApp {
             status_banner: "等待启动".to_string(),
             log_failures_only: false,
             logs,
+            update_rx: Some(update_rx),
+            update_notice: UpdateNotice::Checking,
+            manual_update_check: false,
+            update_prompt: None,
+            update_toast: None,
         }
+    }
+
+    fn show_update_toast(&mut self, message: impl Into<String>) {
+        self.update_toast = Some((message.into(), Instant::now()));
+    }
+
+    /// 发现新版本时的确认弹窗：由用户决定立即更新或暂不更新
+    fn show_update_prompt(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_prompt.clone() else {
+            return;
+        };
+        let mut do_update = false;
+        let mut do_cancel = false;
+        egui::Window::new("发现新版本")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(400.0)
+            .max_width(400.0)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(248, 250, 255))
+                    .stroke(Stroke::new(1.6, CHIP_UNSELECTED_BORDER))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 30,
+                        spread: 0,
+                        color: Color32::from_rgba_premultiplied(60, 80, 150, 70),
+                    }),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("✨ 发现新版本")
+                        .size(19.0)
+                        .strong()
+                        .color(C_INK),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "新版本：{}　　当前版本：v{CURRENT_VERSION}",
+                        info.tag
+                    ))
+                    .size(13.5)
+                    .strong()
+                    .color(C_INDIGO),
+                );
+                if info.size > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "安装包大小：{:.1} MB",
+                            info.size as f64 / 1_048_576.0
+                        ))
+                        .size(12.5)
+                        .color(C_SUB),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("是否现在从 GitHub 下载新版本并自动重启安装？")
+                        .size(12.5)
+                        .color(C_SUB),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let update_resp =
+                            hero_gradient_capsule(ui, "立即更新", 118.0, 38.0, !self.is_running)
+                                .on_hover_text(if self.is_running {
+                                    "请先等待当前图片处理完成"
+                                } else {
+                                    "下载完成后自动重启并替换为新版本"
+                                });
+                        if widget_activated(ui, &update_resp) && !self.is_running {
+                            do_update = true;
+                        }
+                        let cancel_resp = capsule_button(ui, "暂不更新", 98.0, 38.0, false, true);
+                        if widget_activated(ui, &cancel_resp) {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            });
+        if !do_update && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            do_cancel = true;
+        }
+        if do_update {
+            self.update_prompt = None;
+            self.start_download_update(info);
+        } else if do_cancel {
+            self.update_prompt = None;
+            self.logs.push("ℹ 已暂缓本次更新".to_string());
+            self.trim_logs();
+        }
+    }
+
+    fn start_check_update(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        spawn_check(tx);
+        self.update_rx = Some(rx);
+        self.update_notice = UpdateNotice::Checking;
+        self.manual_update_check = true;
+        self.logs.push("🔄 正在检查更新…".to_string());
+        self.trim_logs();
+    }
+
+    fn start_download_update(&mut self, info: UpdateInfo) {
+        if self.update_rx.is_some() || self.is_running {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let total = info.size;
+        self.update_rx = Some(rx);
+        self.update_notice = UpdateNotice::Downloading {
+            tag: info.tag.clone(),
+            downloaded: 0,
+            total,
+        };
+        self.logs.push(format!("⬇ 开始下载更新 {} …", info.tag));
+        self.trim_logs();
+        spawn_download(info, tx);
+    }
+
+    fn drain_update_events(&mut self) {
+        let mut events: Vec<UpdateEvent> = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.update_rx = None;
+            if matches!(self.update_notice, UpdateNotice::Checking) {
+                self.update_notice = UpdateNotice::Idle;
+                if self.manual_update_check {
+                    self.logs.push("⚠ 更新检查线程意外中断".to_string());
+                }
+            } else if matches!(self.update_notice, UpdateNotice::Downloading { .. }) {
+                self.update_notice = UpdateNotice::Idle;
+                self.logs.push("✗ 更新下载线程意外中断".to_string());
+            }
+            self.manual_update_check = false;
+        }
+        for ev in events {
+            match ev {
+                UpdateEvent::CheckResult(Ok(Some(info))) => {
+                    self.update_rx = None;
+                    self.manual_update_check = false;
+                    self.update_notice = UpdateNotice::Idle;
+                    self.update_prompt = Some(info.clone());
+                    self.logs.push(format!(
+                        "✨ 发现新版本 {}（当前 v{CURRENT_VERSION}），已弹出更新确认窗口",
+                        info.tag
+                    ));
+                }
+                UpdateEvent::CheckResult(Ok(None)) => {
+                    self.update_rx = None;
+                    self.update_notice = UpdateNotice::Idle;
+                    if self.manual_update_check {
+                        self.logs
+                            .push(format!("ℹ 当前已是最新版本 v{CURRENT_VERSION}"));
+                        self.show_update_toast(format!("✨ 当前已是最新版本 v{CURRENT_VERSION}"));
+                    }
+                    self.manual_update_check = false;
+                }
+                UpdateEvent::CheckResult(Err(e)) => {
+                    self.update_rx = None;
+                    self.update_notice = UpdateNotice::Idle;
+                    self.logs.push(format!("⚠ 检查更新失败：{e}"));
+                    self.manual_update_check = false;
+                }
+                UpdateEvent::DownloadProgress { downloaded, total } => {
+                    if let UpdateNotice::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_notice
+                    {
+                        *d = downloaded;
+                        if total > 0 {
+                            *t = total;
+                        }
+                    }
+                }
+                UpdateEvent::DownloadDone(path) => {
+                    self.update_rx = None;
+                    self.logs
+                        .push("✓ 更新包下载完成，正在重启并安装新版本…".to_string());
+                    match launch_updater(&path) {
+                        Ok(()) => {
+                            self.trim_logs();
+                            std::process::exit(0);
+                        }
+                        Err(e) => {
+                            self.update_notice = UpdateNotice::Idle;
+                            self.logs.push(format!("✗ 启动安装更新失败：{e}"));
+                        }
+                    }
+                }
+                UpdateEvent::DownloadFailed(e) => {
+                    self.update_rx = None;
+                    self.update_notice = UpdateNotice::Idle;
+                    self.logs.push(format!("✗ 更新下载失败：{e}"));
+                }
+            }
+        }
+        self.trim_logs();
     }
 
     fn current_preset(&self) -> Option<&PresetSpec> {
@@ -635,7 +883,12 @@ impl eframe::App for PhotoResizerApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        self.drain_update_events();
         self.handle_dropped_files(&ctx);
+        if self.update_rx.is_some() {
+            // 后台检查/下载更新期间保持 6Hz 轮询，及时刷新进度和横幅
+            ctx.request_repaint_after(std::time::Duration::from_millis(160));
+        }
 
         // 取消超时保护：正常情况下顺序调度会在当前图片完成后立即停止；
         // 若某张图片卡在底层解码/缩放超过 10 秒无法响应取消，强制结束等待，保证停止/关闭一定可用。
@@ -678,7 +931,7 @@ impl eframe::App for PhotoResizerApp {
 
         let dirty = self.is_current_dirty();
 
-        let modal_open = self.confirm_save.is_some();
+        let modal_open = self.confirm_save.is_some() || self.update_prompt.is_some();
         egui::CentralPanel::default()
             .frame(Frame::NONE.inner_margin(Margin::same(18)))
             .show(ui, |ui| {
@@ -760,6 +1013,41 @@ impl eframe::App for PhotoResizerApp {
                                 );
                             });
                         });
+
+                        // ── 更新下载进度横幅（仅在确认更新并下载时显示）──
+                        if let UpdateNotice::Downloading {
+                            tag,
+                            downloaded,
+                            total,
+                        } = self.update_notice.clone()
+                        {
+                            Frame::NONE
+                                .fill(Color32::from_rgba_premultiplied(224, 242, 254, 235))
+                                .stroke(Stroke::new(1.5, C_CYAN))
+                                .corner_radius(CornerRadius::same(20))
+                                .inner_margin(Margin::symmetric(16, 10))
+                                .show(ui, |ui| {
+                                    let pct = if total > 0 {
+                                        (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⬇ 正在下载更新 {tag} … {:.0}%（{:.1}/{:.1} MB）",
+                                                pct * 100.0,
+                                                downloaded as f64 / 1_048_576.0,
+                                                total as f64 / 1_048_576.0
+                                            ))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(C_INK),
+                                        );
+                                    });
+                                    capsule_progress_bar(ui, pct);
+                                });
+                        }
 
                         // ── 常用尺寸预设胶囊网格（未选中态也有清晰胶囊边框）──
                         glass_card(ui, |ui| {
@@ -892,6 +1180,34 @@ impl eframe::App for PhotoResizerApp {
                                         }
                                     }
                                 }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let busy = self.update_rx.is_some();
+                                    let checking =
+                                        matches!(self.update_notice, UpdateNotice::Checking);
+                                    let downloading = matches!(
+                                        self.update_notice,
+                                        UpdateNotice::Downloading { .. }
+                                    );
+                                    let label = if checking && busy {
+                                        "检查中…"
+                                    } else if downloading && busy {
+                                        "更新中…"
+                                    } else {
+                                        "检查更新"
+                                    };
+                                    let check_resp = capsule_button(
+                                        ui,
+                                        label,
+                                        86.0,
+                                        30.0,
+                                        false,
+                                        !busy && !self.is_running,
+                                    )
+                                    .on_hover_text("从 GitHub 获取最新版本 Release");
+                                    if widget_activated(ui, &check_resp) {
+                                        self.start_check_update();
+                                    }
+                                });
                             });
 
                             ui.add_space(8.0);
@@ -1027,6 +1343,41 @@ impl eframe::App for PhotoResizerApp {
 
         // 二次保存确认弹窗
         self.show_save_confirm_modal(&ctx);
+        // 新版本确认弹窗
+        self.show_update_prompt(&ctx);
+
+        // 巨大气泡提示（自动消失，用于“已是最新版本”等轻量反馈）
+        if let Some((message, started)) = self.update_toast.clone() {
+            const TOAST_SECS: f32 = 2.6;
+            let elapsed = started.elapsed().as_secs_f32();
+            if elapsed >= TOAST_SECS {
+                self.update_toast = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(
+                    ((TOAST_SECS - elapsed) * 1000.0).min(200.0) as u64,
+                ));
+                egui::Area::new(egui::Id::unique("update_big_toast"))
+                    .order(egui::Order::Foreground)
+                    .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, 70.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        Frame::NONE
+                            .fill(Color32::from_rgb(255, 255, 255))
+                            .stroke(Stroke::new(2.5, C_INDIGO))
+                            .corner_radius(CornerRadius::same(34))
+                            .inner_margin(Margin::symmetric(38, 24))
+                            .shadow(egui::Shadow {
+                                offset: [0, 12],
+                                blur: 34,
+                                spread: 0,
+                                color: Color32::from_rgba_premultiplied(70, 90, 170, 90),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(message).size(25.0).strong().color(C_INK));
+                            });
+                    });
+            }
+        }
     }
 }
 

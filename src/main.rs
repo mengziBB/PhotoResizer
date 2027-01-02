@@ -3,6 +3,7 @@
 mod model;
 mod processor;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
